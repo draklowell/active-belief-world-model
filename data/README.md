@@ -250,6 +250,23 @@ generated tokens) and `mean_seconds_outside_engine`, the remainder: PNG encoding
 the upload, request parsing and image decoding on the server, and the reply. With several
 workers the uploads share the link, so the remainder includes waiting for bandwidth.
 
+### Viewing labels
+
+`scripts/view_cuwm_labels.py` writes an HTML page with the screenshots, action and label of every
+labelled transition. With several label files, the labels of one transition are shown side by
+side, and a transition one run did not label is marked "No label":
+
+```bash
+uv run python scripts/view_cuwm_labels.py data/interim/cuwm/pilot/qwen3vl.jsonl
+uv run python scripts/view_cuwm_labels.py data/interim/cuwm/pilot/qwen3vl.jsonl \
+  data/interim/cuwm/pilot/qwen3vl-hint.jsonl
+```
+
+The page is written next to the first label file, or to `--output`. It marks the pointer position
+on the current screenshot, and the pixel difference and `next_observation` fold out.
+`--transitions` and `--images-dir` default to `data/interim/cuwm/sample.parquet` and
+`data/raw/agentnet/images`. Screenshots are linked relative to the page, so moving it breaks them.
+
 ## Layout
 
 | Path                 | Contents                                                         |
