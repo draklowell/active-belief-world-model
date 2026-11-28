@@ -137,9 +137,14 @@ def main() -> None:
             """
             path = IMAGES_DIR / row["name"]
             if not path.exists():
-                url = segment_url(commit, row["disk"], last_disk)
+                disk = row["disk"]
                 data = fetch_entry(
-                    client, url, row["offset"], row["compressed_bytes"], row["crc32"]
+                    client,
+                    segment_url(commit, disk, last_disk),
+                    segment_url(commit, disk + 1, last_disk) if disk < last_disk else None,
+                    row["offset"],
+                    row["compressed_bytes"],
+                    row["crc32"],
                 )
                 path.write_bytes(data)
             return hashlib.sha256(path.read_bytes()).hexdigest()
