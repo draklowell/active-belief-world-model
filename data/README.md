@@ -146,10 +146,16 @@ using [`cuwm-qwen3vl/transition_annotation.j2`](../src/prompts/templates/cuwm-qw
 The template includes the world model's inference prompt,
 `cuwm-qwen3vl/textual_state_transition.j2`, verbatim and asks the teacher to answer it as an
 ideal world model would, so labels follow the same structure, region order and quoting rules
-the trained model is prompted with. Additional rules ground every change in the next
-screenshot, follow the screenshot when it disagrees with the action or its description, ignore
-the clock, exclude the task goal, and keep the answer under 300 words to fit the world model's
-512 token limit.
+the trained model is prompted with. Labelling rules after the quoted prompt ground every change
+in a comparison of the two screenshots, prefer the screenshots and the action coordinates to a
+disagreeing `gui_description`, ignore the clock and exclude the task goal. Wording rules ask for a
+single paragraph in the future tense without hedging, name an element as unchanged only after
+comparing it, and keep the answer under 300 words to fit the world model's 512 token limit. Label
+records name only the template path, so labels of different template versions belong in different
+output files. Among the pilot labels of 2026-11-28 and 2026-11-29, the files named `prompt4` were
+written with this version, the files named `prompt2` with labelling rules after the quoted prompt
+but without the separate wording rules, the files named `prompt3` with wording rules and an example,
+and the others with rules before the quoted prompt.
 
 | Slot               | Value                                                                    |
 | ------------------ | ------------------------------------------------------------------------ |

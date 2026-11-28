@@ -262,7 +262,7 @@ def test_annotation_quotes_the_complete_world_model_prompt() -> None:
         gui_description=ANNOTATION_CONTEXT["gui_description"],
     )
     prompt = render_annotation()
-    assert prompt.endswith(f"World model prompt:\n<<<\n{world_model_prompt}\n>>>")
+    assert f"World model prompt:\n<<<\n{world_model_prompt}\n>>>\n\nLabelling rules:\n" in prompt
     assert prompt.index("[Current UI screenshot]") < prompt.index("[Next UI screenshot]")
     assert prompt.count("[Next UI screenshot]") == 1
 
@@ -270,11 +270,31 @@ def test_annotation_quotes_the_complete_world_model_prompt() -> None:
 def test_annotation_states_the_labelling_rules() -> None:
     """Ground labels in the next screenshot without leaking the task or the hidden image."""
     prompt = render_annotation()
-    assert "describe what the Next UI Screenshot shows" in prompt
+    assert "describe what the second screenshot shows" in prompt
     assert "Do not mention the user's goal, the task, or possible next steps." in prompt
-    assert "never reveal that you saw the Next UI Screenshot" in prompt
+    assert "Never reveal that you saw the second screenshot" in prompt
     assert "Ignore changes of the system clock in the top bar." in prompt
-    assert "Keep the answer under 300 words." in prompt
+    assert prompt.endswith("Keep the answer under 300 words.")
+
+
+def test_annotation_rules_follow_the_quoted_prompt_and_distrust_the_description() -> None:
+    """Place the rules last and prefer the screenshots and coordinates to the description."""
+    prompt = render_annotation()
+    rules = prompt.partition("\n>>>\n\n")[2]
+    assert "Compare the two screenshots first" in rules
+    assert "Never describe a change only because the description announces it." in rules
+    assert "from 0 to 999 on both axes" in rules
+
+
+def test_annotation_wording_rules_ask_for_one_predictive_paragraph() -> None:
+    """Ask for future tense and avoid repeating the term that labels must not contain."""
+    rules = render_annotation().partition("\n>>>\n\n")[2]
+    wording = rules.partition("\n\nWording rules:\n")[2]
+    assert 'in the future tense with "will"' in wording
+    assert "Write one paragraph" in wording
+    assert rules.count("Next UI Screenshot") == 1
+    assert "only if you compared it in both screenshots" in wording
+    assert "example" not in wording
 
 
 def test_annotation_adds_the_next_observation_only_when_given() -> None:
