@@ -104,6 +104,10 @@ IMAGE_BASE_URL=http://<instance ip>:<external port for 8001>/v1
 IMAGE_API_KEY=<API_KEY>
 ```
 
+Use `config/cuwm-vllm-omni.toml`, whose `vllm_omni_image` backend sends vLLM-Omni
+sampling fields. The `stable_diffusion_image` backend targets stable-diffusion.cpp
+and is not compatible with this server.
+
 ## Unverified assumptions
 
 The image build is checked in CI, but GPU serving has not been validated here.
