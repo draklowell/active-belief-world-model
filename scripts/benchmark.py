@@ -18,7 +18,7 @@ from decouple import config
 from desktop_env.desktop_env import DesktopEnv
 
 from agents.base import Agent
-from experiment_log import ExperimentLog, TaskLog, span
+from experiment_log import ExperimentLog, SpanType, TaskLog, span
 
 logger = logging.getLogger(__name__)
 
@@ -130,7 +130,7 @@ def run_task(
     Returns:
         The environment's evaluation score.
     """
-    with span("reset", "TOOL") as reset_span:
+    with span("reset", SpanType.TOOL) as reset_span:
         observation = env.reset(task_config=task)
         reset_span.outputs = {"observation": observation["screenshot"]}
 
@@ -140,11 +140,11 @@ def run_task(
 
     try:
         for step in range(1, settings["max_steps"] + 1):
-            with span(f"step_{step}", "CHAIN"):
+            with span(f"step_{step}", SpanType.CHAIN):
 
                 with span(
                     "predict",
-                    "AGENT",
+                    SpanType.AGENT,
                     inputs={
                         "instruction": task["instruction"],
                         "observation": observation["screenshot"],
@@ -159,7 +159,7 @@ def run_task(
 
                     with span(
                         f"action_{action_index}",
-                        "TOOL",
+                        SpanType.TOOL,
                         inputs={"action": action, "pause": settings["sleep_after_execution"]},
                     ) as action_span:
                         observation, reward, is_done, info = env.step(
@@ -186,7 +186,7 @@ def run_task(
         }
 
     finally:
-        with span("record_video", "TOOL") as video_span:
+        with span("record_video", SpanType.TOOL) as video_span:
             env.controller.end_recording(str(task_log.directory / "recording.mp4"))
             video_span.outputs = {"video": "recording.mp4"}
 
@@ -251,7 +251,7 @@ def run_tasks(
                     experiment.start_task(domain, task_id) as task_log,
                     span(
                         "task",
-                        "CHAIN",
+                        SpanType.CHAIN,
                         inputs={"task": task, "settings": settings, "agent_config": agent_config},
                     ) as task_span,
                 ):

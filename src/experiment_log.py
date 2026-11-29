@@ -8,6 +8,7 @@ from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -180,13 +181,33 @@ class TaskLog:
             spans_file.write(json.dumps(self.experiment.serialize(record)) + "\n")
 
 
+class SpanType(StrEnum):
+    """Categories of traced work, named after the common MLflow span types.
+
+    `LLM` and `CHAT_MODEL` mark text and chat model requests, `AGENT` an agent decision,
+    `TOOL` an environment or external tool call, `CHAIN` a group of nested spans,
+    `RETRIEVER`, `EMBEDDING`, and `PARSER` the matching pipeline stages, and `UNKNOWN`
+    work that fits no other category.
+    """
+
+    LLM = "LLM"
+    CHAT_MODEL = "CHAT_MODEL"
+    AGENT = "AGENT"
+    TOOL = "TOOL"
+    CHAIN = "CHAIN"
+    RETRIEVER = "RETRIEVER"
+    EMBEDDING = "EMBEDDING"
+    PARSER = "PARSER"
+    UNKNOWN = "UNKNOWN"
+
+
 @dataclass
 class Span:
     """Unit of traced work whose inputs and outputs are recorded when it finishes.
 
     Attributes:
         name: Span name, such as `predict` or `step_1`.
-        span_type: Span category, such as `CHAIN`, `AGENT`, `TOOL`, or `CHAT_MODEL`.
+        span_type: Category of the traced work.
         inputs: Values consumed by the work.
         outputs: Values produced by the work, assigned before the span finishes.
         parent_id: Identifier of the enclosing span, or None for a root span.
@@ -194,7 +215,7 @@ class Span:
     """
 
     name: str
-    span_type: str
+    span_type: SpanType
     inputs: object = None
     outputs: object = None
     parent_id: str | None = None
@@ -206,7 +227,7 @@ CURRENT_SPAN: ContextVar[str | None] = ContextVar("current_span", default=None)
 
 
 @contextmanager
-def span(name: str, span_type: str, inputs: object = None) -> Generator[Span]:
+def span(name: str, span_type: SpanType, inputs: object = None) -> Generator[Span]:
     """Trace work nested in the current span and append it to the active task on exit.
 
     Outside an active task the span is yielded but not recorded. An exception is recorded
@@ -214,7 +235,7 @@ def span(name: str, span_type: str, inputs: object = None) -> Generator[Span]:
 
     Args:
         name: Span name.
-        span_type: Span category, such as `CHAIN`, `AGENT`, `TOOL`, or `CHAT_MODEL`.
+        span_type: Category of the traced work.
         inputs: Values consumed by the work.
 
     Yields:

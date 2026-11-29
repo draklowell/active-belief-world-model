@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel
 
-from experiment_log import ExperimentLog, TaskLog, span
+from experiment_log import ExperimentLog, SpanType, TaskLog, span
 
 
 class Usage(BaseModel):
@@ -71,8 +71,8 @@ def test_serialize_replaces_images_and_dumps_models(experiment: ExperimentLog) -
 def test_span_records_nested_parents_in_completion_order(experiment: ExperimentLog) -> None:
     """Link child spans to their parent and append each span when it finishes."""
     with experiment.start_task("chrome", "task-1") as task_log:
-        with span("task", "CHAIN", inputs={"id": "task-1"}) as task_span:
-            with span("predict", "AGENT") as predict_span:
+        with span("task", SpanType.CHAIN, inputs={"id": "task-1"}) as task_span:
+            with span("predict", SpanType.AGENT) as predict_span:
                 predict_span.outputs = {"actions": ["DONE"]}
             task_span.outputs = {"score": 1.0}
     child, parent = read_spans(task_log)
@@ -95,7 +95,7 @@ def test_span_records_error_and_propagates(experiment: ExperimentLog) -> None:
     with (
         pytest.raises(ValueError, match="truncated"),
         experiment.start_task("chrome", "task-1") as task_log,
-        span("chat_completion", "CHAT_MODEL"),
+        span("chat_completion", SpanType.CHAT_MODEL),
     ):
         raise ValueError("truncated")
     (record,) = read_spans(task_log)
@@ -107,7 +107,9 @@ def test_span_records_error_and_propagates(experiment: ExperimentLog) -> None:
 
 def test_span_outside_task_writes_nothing(tmp_path: Path) -> None:
     """Allow agents and world models to run without an active benchmark task."""
-    with span("chat_completion", "CHAT_MODEL", inputs={"image": b"screenshot"}) as model_span:
+    with span(
+        "chat_completion", SpanType.CHAT_MODEL, inputs={"image": b"screenshot"}
+    ) as model_span:
         model_span.outputs = "response"
     assert model_span.outputs == "response"
     assert list(tmp_path.iterdir()) == []

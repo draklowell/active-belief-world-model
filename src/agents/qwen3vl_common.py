@@ -10,7 +10,7 @@ import openai
 from openai.types.chat import ChatCompletionMessageParam
 from PIL import Image
 
-from experiment_log import span
+from experiment_log import SpanType, span
 from prompts import render
 
 
@@ -216,7 +216,7 @@ def request_chat_completion(
     """
     with span(
         "chat_completion",
-        "CHAT_MODEL",
+        SpanType.CHAT_MODEL,
         inputs={
             "model": model,
             "messages": messages,

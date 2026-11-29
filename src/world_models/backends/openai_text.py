@@ -9,7 +9,7 @@ from openai import APIConnectionError, BadRequestError, InternalServerError, Ope
 from openai.types.chat import ChatCompletionMessageParam
 from PIL import Image
 
-from experiment_log import span
+from experiment_log import SpanType, span
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +84,7 @@ class OpenAITextModel:
         logger.info("Requesting text from %s", self.model)
         with span(
             "chat_completion",
-            "CHAT_MODEL",
+            SpanType.CHAT_MODEL,
             inputs={
                 "model": self.model,
                 "messages": messages,

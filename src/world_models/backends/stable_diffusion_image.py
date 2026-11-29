@@ -9,7 +9,7 @@ from decouple import config
 from openai import APIConnectionError, BadRequestError, InternalServerError, OpenAI, RateLimitError
 from PIL import Image, ImageOps
 
-from experiment_log import span
+from experiment_log import SpanType, span
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +108,7 @@ class StableDiffusionImageModel:
         size = f"{padded_width}x{padded_height}"
         with span(
             "image_edit",
-            "TOOL",
+            SpanType.TOOL,
             inputs={
                 "model": self.model,
                 "image": image_buffer.getvalue(),
