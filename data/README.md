@@ -267,13 +267,51 @@ on the current screenshot, and the pixel difference and `next_observation` fold 
 `--transitions` and `--images-dir` default to `data/interim/cuwm/sample.parquet` and
 `data/raw/agentnet/images`. Screenshots are linked relative to the page, so moving it breaks them.
 
+### Export
+
+`scripts/export_cuwm_dataset.py` turns the labels into training records for both CUWM stages:
+
+```bash
+uv run python scripts/export_cuwm_dataset.py --config config/cuwm-export.toml
+```
+
+| Key in `config/cuwm-export.toml` | Supplied value                       | Meaning                                                                                         |
+| -------------------------------- | ------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| `labels`                         | `"data/interim/cuwm/labels.jsonl"`   | Labels to export                                                                                |
+| `transitions`                    | `"data/interim/cuwm/sample.parquet"` | Transitions of the labels                                                                       |
+| `images_dir`                     | `"data/raw/agentnet/images"`         | Directory of the downloaded screenshots                                                         |
+| `output_dir`                     | `"data/processed/cuwm"`              | Directory of the export                                                                         |
+| `image_max_pixels`               | `1048576`                            | Pixel budget of the screenshots of the image editing model                                      |
+| `excluded`                       | Two ids                              | Transitions left out, as `task_id/index`; both labels invent a change although no pixel changes |
+
+| File in `data/processed/cuwm/` | Contents                                                                                 |
+| ------------------------------ | ---------------------------------------------------------------------------------------- |
+| `text/<split>.jsonl`           | `id`, `domain`, `image`, `prompt`, `response`, `changed_fraction`                        |
+| `image/<split>.jsonl`          | `id`, `domain`, `source_image`, `target_image`, `prompt`, `changed_fraction`             |
+| `text_images/`                 | Current screenshots, processed like the agent does before it calls CUWM (1920x1088)      |
+| `edit_images/`                 | Current and next screenshots within `image_max_pixels`, sides divisible by 16 (1360x768) |
+| `export_info.json`             | Settings, dropped ids, rows per split, rewritten labels and teachers                     |
+
+Image paths are relative to the export. The prompts equal those CUWM sends to its models at
+inference. A text record becomes one chat with an empty system message, a user message with the
+image before the prompt, and the response, as `OpenAITextModel` sends it. The image records are
+smaller than the 1920x1088 screenshots the image model receives at inference with the supplied
+`config/cuwm.toml`, which sets no `max_size`.
+
+Labels are cleaned: paragraphs are joined, and phrases that name the second screenshot, such as
+"In the Next UI Screenshot,", are cut or reworded. A label that still names it stops the export.
+Unlabelled transitions are dropped. `changed_fraction` is the share of pixels whose largest
+channel difference exceeds 24, ignoring the top 40 rows, and filters nothing. Existing screenshots
+are kept, so a rerun with new labels replaces only the records; delete `edit_images/` after
+changing `image_max_pixels`.
+
 ## Layout
 
 | Path                 | Contents                                                         |
 | -------------------- | ---------------------------------------------------------------- |
 | `data/raw/agentnet/` | Downloaded JSONL files, `REVISION.txt`, image index and manifest |
 | `data/interim/cuwm/` | CUWM transitions, their sample, overlap report and build summary |
-| `data/processed/`    | Model-ready data, currently empty                                |
+| `data/processed/`    | Model-ready CUWM training records and their screenshots          |
 
 Exploration of the data is in `notebooks/01_agentnet_eda.ipynb` and
 `notebooks/02_agentnet_images_eda.ipynb`.
