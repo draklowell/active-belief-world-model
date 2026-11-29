@@ -21,7 +21,8 @@ Research project on active belief world models for computer-use agents, evaluate
 ├── results/              # experiment results
 ├── evaluation_examples/  # OSWorld task definitions
 ├── docs/                 # proposal, poster, slides, and supporting docs
-└── .github/workflows/    # lint.yml
+├── docker/               # inference server container (see docker/inference-server/README.md)
+└── .github/workflows/    # lint.yml and docker-inference-server.yml
 ```
 
 ## Quick start
