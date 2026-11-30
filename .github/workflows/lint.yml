@@ -39,7 +39,7 @@ jobs:
         run: uv python install
 
       - name: Install Python dependencies
-        run: uv sync --locked
+        run: uv sync --locked --group training
 
       - name: flake8
         run: uv run --locked --no-sync flake8 src/ scripts/ tests/ app/
