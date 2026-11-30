@@ -36,8 +36,12 @@ CRC32, and writes `data/raw/agentnet/ubuntu_images_manifest.csv` with sha256 dig
 | Path                 | Contents                                                         |
 | -------------------- | ---------------------------------------------------------------- |
 | `data/raw/agentnet/` | Downloaded JSONL files, `REVISION.txt`, image index and manifest |
-| `data/interim/`      | Intermediate forms of the raw data, currently empty              |
-| `data/processed/`    | Model-ready data, currently empty                                |
+| `data/interim/`      | Intermediate forms of the raw data, such as transition labels    |
+| `data/processed/`    | Model-ready data, such as the CUWM training manifest             |
+
+`scripts/prepare_transitions.py` writes the shared CUWM transition manifest, its trajectory
+splits, and a validation report to `data/processed/cuwm_transitions/`; the expected label
+format is described in the [training README](../src/training/README.md#dataset-contract).
 
 Exploration of the data is in `notebooks/01_agentnet_eda.ipynb` and
 `notebooks/02_agentnet_images_eda.ipynb`.
