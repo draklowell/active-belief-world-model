@@ -1,0 +1,65 @@
+[model]
+model_id = "mage-flow-community/Mage-Flow-Edit"
+revision = "fd7119d80fff2e5be21178edf2a93877955540b9"
+prompt_set = "cuwm-qwen3vl"
+max_size = 1344
+padding_multiple = 16
+vl_condition_long_edge = 384
+
+[data]
+dataset_dir = "data/processed/cuwm_transitions"
+image_root = "data/raw/agentnet/images"
+
+[data.train_quality]
+excluded_quality = ["incorrect"]
+
+[data.eval_quality]
+excluded_quality = ["incorrect"]
+
+[lora]
+rank = 32
+alpha = 32
+dropout = 0.0
+target_modules = 'transformer_blocks\.\d+\.(attn\.(to_q|to_k|to_v|add_q_proj|add_k_proj|add_v_proj|to_add_out|to_out\.0)|img_mlp\.net\.2|txt_mlp\.net\.2|img_mod\.1|txt_mod\.1)'
+
+[optimization]
+learning_rate = 1.0e-4
+weight_decay = 0.01
+epochs = 3
+micro_batch_size = 1
+gradient_accumulation_steps = 8
+warmup_ratio = 0.02
+scheduler = "constant_with_warmup"
+max_grad_norm = 1.0
+
+[flow_matching]
+timestep_sampling = "uniform"
+shift = 6.0
+
+[cache]
+enabled = false
+directory = ".artifacts/training/visual-latent-cache"
+
+[runtime]
+precision = "bf16"
+gradient_checkpointing = true
+dataloader_workers = 4
+pin_memory = true
+seed = 2026
+
+[evaluation]
+eval_steps = 250
+max_eval_samples = 32
+validation_sigmas = [0.25, 0.5, 0.75, 0.9]
+generation_samples = 8
+sampling_steps = 30
+guidance_scale = 5.0
+generation_seed = 2026
+change_threshold = 0.03
+
+[output]
+output_dir = ".artifacts/training/visual"
+run_name = "mage-flow-edit-cuwm-lora-r32"
+logging_steps = 10
+save_steps = 250
+save_total_limit = 3
