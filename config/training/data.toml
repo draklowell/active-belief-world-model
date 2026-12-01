@@ -1,0 +1,17 @@
+output_dir = "data/processed/cuwm_transitions"
+image_root = "data/raw/agentnet/images"
+seed = 2026
+decode_images = true
+workers = 8
+
+[source]
+format = "agentnet"
+trajectories = "data/raw/agentnet/agentnet_ubuntu_5k.jsonl"
+labels = "data/interim/cuwm_transition_labels.jsonl"
+join_on = ["trajectory_id", "step_id"]
+source_name = "xlangai/AgentNet agentnet_ubuntu_5k.jsonl"
+
+[splits]
+train = 0.8
+validation = 0.1
+test = 0.1
