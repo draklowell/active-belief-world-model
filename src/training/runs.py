@@ -251,19 +251,15 @@ def latest_checkpoint(checkpoints_dir: Path, completion_file: str) -> Path | Non
     """
     if not checkpoints_dir.is_dir():
         return None
-    checkpoints = [
-        path
+    checkpoints = {
+        int(path.name.removeprefix(CHECKPOINT_PREFIX)): path
         for path in checkpoints_dir.iterdir()
         if path.is_dir()
         and path.name.startswith(CHECKPOINT_PREFIX)
         and path.name.removeprefix(CHECKPOINT_PREFIX).isdigit()
         and (path / completion_file).is_file()
-    ]
-    return max(
-        checkpoints,
-        key=lambda path: int(path.name.removeprefix(CHECKPOINT_PREFIX)),
-        default=None,
-    )
+    }
+    return checkpoints[max(checkpoints)] if checkpoints else None
 
 
 def append_metrics(path: Path, record: dict) -> None:

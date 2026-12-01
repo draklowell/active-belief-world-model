@@ -9,7 +9,8 @@ from pathlib import Path
 import polars as pl
 import torch
 from accelerate import Accelerator, DataLoaderConfiguration, DistributedDataParallelKwargs
-from accelerate.utils import set_seed
+from accelerate.tracking import GeneralTracker
+from accelerate.utils import LoggerType, set_seed
 from diffusers.optimization import get_scheduler
 from einops import rearrange
 from huggingface_hub import snapshot_download
@@ -505,10 +506,11 @@ def train_visual_model(config: VisualTrainingConfig, should_resume: bool) -> Pat
         Directory of the final LoRA adapter.
     """
     run_dir = config.output.output_dir / config.output.run_name
+    log_with: list[str | LoggerType | GeneralTracker] = [*config.runtime.report_to]
     accelerator = Accelerator(
         mixed_precision="bf16",
         gradient_accumulation_steps=config.optimization.gradient_accumulation_steps,
-        log_with=config.runtime.report_to or None,
+        log_with=log_with or None,
         project_dir=str(run_dir),
         dataloader_config=DataLoaderConfiguration(
             use_seedable_sampler=True, data_seed=config.runtime.seed

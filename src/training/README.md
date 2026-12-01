@@ -453,7 +453,7 @@ All tables reject unknown keys. Omitted keys use the defaults in `config.py`.
 | `config/training/visual.toml`  | as textual, plus `[flow_matching]` and `[cache]`                                                                                        |
 
 Key settings: `model_id` and `revision` select the checkpoint; `prompt_set` selects the
-CUWM templates; `min_pixels` and `max_pixels` (textual) bound the visual token budget;
+CUWM templates; `min_pixels` and `max_pixels` (textual, set together) bound the visual token budget;
 `max_size`, `padding_multiple`, and `vl_condition_long_edge` (visual) set the geometry;
 `micro_batch_size`, `gradient_accumulation_steps`, `precision`, `gradient_checkpointing`,
 `dataloader_workers`, and `pin_memory` configure GPU usage; `eval_steps`, `save_steps`,

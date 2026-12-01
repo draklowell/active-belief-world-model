@@ -217,7 +217,7 @@ class LoraSettings(ConfigTable):
     """
 
     rank: int = Field(gt=0)
-    alpha: float = Field(gt=0)
+    alpha: int = Field(gt=0)
     dropout: float = Field(default=0.0, ge=0.0, lt=1.0)
     target_modules: str | list[str]
 
@@ -295,8 +295,10 @@ class TextualModelSettings(ConfigTable):
         revision: Commit hash or tag of the base checkpoint.
         prompt_set: CUWM prompt template directory used at inference.
         attention_implementation: Attention kernel requested from transformers.
-        min_pixels: Lower bound of resized screenshot pixels, or the processor default.
-        max_pixels: Upper bound of resized screenshot pixels, or the processor default.
+        min_pixels: Lower bound of resized screenshot pixels, set together with `max_pixels`,
+            or the processor default when both are omitted.
+        max_pixels: Upper bound of resized screenshot pixels, set together with `min_pixels`,
+            or the processor default when both are omitted.
         max_sequence_length: Longest accepted tokenized example; longer examples fail.
         quantization: Base weight quantization; `nf4` enables QLoRA through bitsandbytes.
     """
@@ -329,11 +331,13 @@ class TextualModelSettings(ConfigTable):
 
     @model_validator(mode="after")
     def check_pixel_bounds(self) -> TextualModelSettings:
-        """Require min_pixels not to exceed max_pixels.
+        """Require min_pixels and max_pixels together, with min_pixels not above max_pixels.
 
         Returns:
             The validated settings.
         """
+        if (self.min_pixels is None) != (self.max_pixels is None):
+            raise ValueError("Set min_pixels and max_pixels together, or omit both.")
         if (
             self.min_pixels is not None
             and self.max_pixels is not None

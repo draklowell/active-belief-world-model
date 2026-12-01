@@ -10,7 +10,9 @@ from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_t
 from torch.utils.data import DataLoader, Dataset
 from transformers import (
     AutoProcessor,
+    AutoTokenizer,
     BitsAndBytesConfig,
+    PreTrainedTokenizerBase,
     ProcessorMixin,
     Qwen3VLForConditionalGeneration,
     Trainer,
@@ -61,26 +63,38 @@ EVALUATION_METRICS = (
 )
 
 
-def build_image_kwargs(processor: ProcessorMixin, settings: TextualModelSettings) -> dict:
+def load_text_processors(
+    settings: TextualModelSettings,
+) -> tuple[ProcessorMixin, PreTrainedTokenizerBase]:
+    """Load the Qwen3-VL processor and tokenizer of the pinned checkpoint.
+
+    Args:
+        settings: Textual model settings with the checkpoint and revision.
+
+    Returns:
+        Processor for chat templates and multimodal encoding, and the matching tokenizer.
+    """
+    processor = AutoProcessor.from_pretrained(settings.model_id, revision=settings.revision)
+    tokenizer = AutoTokenizer.from_pretrained(settings.model_id, revision=settings.revision)
+    if tokenizer is None:
+        raise ValueError(f"{settings.model_id} provides no loadable tokenizer.")
+    return processor, tokenizer
+
+
+def build_image_kwargs(settings: TextualModelSettings) -> dict:
     """Build processor keyword arguments that bound the resized screenshot area.
 
     Args:
-        processor: Qwen3-VL processor whose image processor holds the default bounds.
-        settings: Textual model settings with optional `min_pixels` and `max_pixels`.
+        settings: Textual model settings with optional `min_pixels` and `max_pixels`, which
+            are configured together.
 
     Returns:
         Empty mapping for the processor defaults, which the vLLM server also uses, or a
         `size` mapping with `shortest_edge` and `longest_edge` pixel bounds.
     """
-    if settings.min_pixels is None and settings.max_pixels is None:
+    if settings.min_pixels is None or settings.max_pixels is None:
         return {}
-    default_size = processor.image_processor.size
-    return {
-        "size": {
-            "shortest_edge": settings.min_pixels or default_size["shortest_edge"],
-            "longest_edge": settings.max_pixels or default_size["longest_edge"],
-        }
-    }
+    return {"size": {"shortest_edge": settings.min_pixels, "longest_edge": settings.max_pixels}}
 
 
 class TransitionTextDataset(Dataset):
@@ -94,6 +108,7 @@ class TransitionTextDataset(Dataset):
         samples: Selected manifest records.
         image_root: Directory against which relative screenshot paths are resolved.
         processor: Qwen3-VL processor with its chat template.
+        tokenizer: Tokenizer of the same checkpoint.
         prompt_set: CUWM prompt template directory.
         image_kwargs: Processor keyword arguments from build_image_kwargs.
         max_sequence_length: Longest accepted example; longer examples fail when
@@ -107,6 +122,7 @@ class TransitionTextDataset(Dataset):
         samples: pl.DataFrame,
         image_root: Path,
         processor: ProcessorMixin,
+        tokenizer: PreTrainedTokenizerBase,
         prompt_set: str,
         image_kwargs: dict,
         max_sequence_length: int,
@@ -115,13 +131,14 @@ class TransitionTextDataset(Dataset):
         self.records = samples.to_dicts()
         self.image_root = image_root
         self.processor = processor
+        self.tokenizer = tokenizer
         self.prompt_set = prompt_set
         self.image_kwargs = image_kwargs
         self.max_sequence_length = max_sequence_length
         self.should_enforce_max_length = should_enforce_max_length
-        tokenizer = processor.tokenizer
-        self.end_token_id = tokenizer.convert_tokens_to_ids(END_OF_TURN_TOKEN)
-        self.excluded_token_ids = set(tokenizer.convert_tokens_to_ids(list(VISION_TOKENS)))
+        vocabulary = tokenizer.get_vocab()
+        self.end_token_id = vocabulary[END_OF_TURN_TOKEN]
+        self.excluded_token_ids = {vocabulary[token] for token in VISION_TOKENS}
 
     def __len__(self) -> int:
         return len(self.records)
@@ -152,9 +169,7 @@ class TransitionTextDataset(Dataset):
                 f"max_sequence_length {self.max_sequence_length}; raise the limit or lower "
                 "max_pixels instead of truncating the target."
             )
-        completion_ids = self.processor.tokenizer(completion_text, add_special_tokens=False)[
-            "input_ids"
-        ]
+        completion_ids = self.tokenizer(completion_text, add_special_tokens=False)["input_ids"]
         labels = build_completion_labels(
             input_ids, completion_ids, self.end_token_id, self.excluded_token_ids
         )
@@ -432,13 +447,14 @@ def train_textual_model(config: TextualTrainingConfig, should_resume: bool) -> P
         prepare_run_directory(config.output.output_dir, config.output.run_name, should_resume)
         record_run_metadata(run_dir, run_metadata, checkpoint)
     state.wait_for_everyone()
-    processor = AutoProcessor.from_pretrained(config.model.model_id, revision=config.model.revision)
-    image_kwargs = build_image_kwargs(processor, config.model)
+    processor, tokenizer = load_text_processors(config.model)
+    image_kwargs = build_image_kwargs(config.model)
     datasets = [
         TransitionTextDataset(
             samples,
             config.data.image_root,
             processor,
+            tokenizer,
             config.model.prompt_set,
             image_kwargs,
             config.model.max_sequence_length,
@@ -470,9 +486,7 @@ def train_textual_model(config: TextualTrainingConfig, should_resume: bool) -> P
     trainer = Trainer(
         model=model,
         args=arguments,
-        data_collator=partial(
-            collate_transition_batch, pad_token_id=processor.tokenizer.pad_token_id
-        ),
+        data_collator=partial(collate_transition_batch, pad_token_id=tokenizer.pad_token_id),
         train_dataset=datasets[0],
         eval_dataset=datasets[1],
         processing_class=processor,
@@ -482,7 +496,7 @@ def train_textual_model(config: TextualTrainingConfig, should_resume: bool) -> P
     final_metrics = trainer.evaluate()
     adapter_dir = run_dir / ADAPTER_DIR
     if trainer.is_world_process_zero():
-        model.save_pretrained(adapter_dir, safe_serialization=True)
+        model.save_pretrained(str(adapter_dir), safe_serialization=True)
         write_json(
             adapter_dir / TRAINING_METADATA_FILE,
             {
@@ -514,8 +528,8 @@ def scan_sequence_lengths(config: TextualTrainingConfig) -> pl.DataFrame:
     Returns:
         One row per example with `split`, `sample_id`, `tokens`, and `supervised_tokens`.
     """
-    processor = AutoProcessor.from_pretrained(config.model.model_id, revision=config.model.revision)
-    image_kwargs = build_image_kwargs(processor, config.model)
+    processor, tokenizer = load_text_processors(config.model)
+    image_kwargs = build_image_kwargs(config.model)
     frames = []
     for split in ("train", "validation"):
         samples, _ = select_textual_split(config, split)
@@ -523,6 +537,7 @@ def scan_sequence_lengths(config: TextualTrainingConfig) -> pl.DataFrame:
             samples,
             config.data.image_root,
             processor,
+            tokenizer,
             config.model.prompt_set,
             image_kwargs,
             config.model.max_sequence_length,
@@ -587,20 +602,21 @@ def evaluate_textual_model(
     subset = order_deterministically(
         samples, config.runtime.seed, config.evaluation.generation_samples
     )
-    processor = AutoProcessor.from_pretrained(config.model.model_id, revision=config.model.revision)
-    processor.tokenizer.padding_side = "left"
-    image_kwargs = build_image_kwargs(processor, config.model)
+    processor, tokenizer = load_text_processors(config.model)
+    image_kwargs = build_image_kwargs(config.model)
     model = load_adapted_textual_model(config, adapter_dir)
+    generate = getattr(model, "generate")
     dataset = TransitionTextDataset(
         subset,
         config.data.image_root,
         processor,
+        tokenizer,
         config.model.prompt_set,
         image_kwargs,
         config.model.max_sequence_length,
         should_enforce_max_length=False,
     )
-    pad_token_id = processor.tokenizer.pad_token_id
+    pad_token_id = tokenizer.pad_token_id
     stop_token_ids = {dataset.end_token_id, pad_token_id}
     records = []
     batch_size = config.evaluation.generation_batch_size
@@ -630,13 +646,21 @@ def evaluate_textual_model(
             for record in batch_records
         ]
         inputs = processor(
-            text=prompts, images=images, padding=True, return_tensors="pt", **image_kwargs
+            text=prompts,
+            images=images,
+            padding=True,
+            padding_side="left",
+            return_tensors="pt",
+            **image_kwargs,
         ).to(model.device)
-        generated = model.generate(
+        generated = generate(
             **inputs, max_new_tokens=config.evaluation.max_new_tokens, do_sample=False
         )[:, inputs["input_ids"].shape[1] :]
-        for record, loss, tokens in zip(batch_records, losses, generated.tolist(), strict=True):
-            prediction = processor.tokenizer.decode(tokens, skip_special_tokens=True).strip()
+        predictions = tokenizer.batch_decode(generated, skip_special_tokens=True)
+        for record, loss, tokens, decoded in zip(
+            batch_records, losses, generated.tolist(), predictions, strict=True
+        ):
+            prediction = decoded.strip()
             reference = record["text_description"].strip()
             records.append(
                 {

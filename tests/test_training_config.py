@@ -58,6 +58,10 @@ def test_textual_pixel_bounds_and_prompt_set_are_checked() -> None:
     with pytest.raises(ValidationError, match="min_pixels"):
         TextualTrainingConfig.model_validate(settings)
     settings = load_toml(CONFIG_DIR / "textual.toml")
+    settings["model"]["max_pixels"] = 1024 * 1024
+    with pytest.raises(ValidationError, match="together"):
+        TextualTrainingConfig.model_validate(settings)
+    settings = load_toml(CONFIG_DIR / "textual.toml")
     settings["model"]["prompt_set"] = "qwen3vl"
     with pytest.raises(ValidationError, match="transition template"):
         TextualTrainingConfig.model_validate(settings)
