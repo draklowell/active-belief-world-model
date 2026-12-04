@@ -233,6 +233,9 @@ contains the agent options. Omitted keys use the defaults below.
 The policy client reads `OPENAI_BASE_URL` and `OPENAI_API_KEY`. CUWM reads the
 endpoints configured in `config/cuwm.toml`, by default `OPENAI_BASE_URL` for the
 textual stage and `IMAGE_BASE_URL` with `IMAGE_API_KEY` for the visual stage.
+To serve MageFlowEdit-Turbo with vLLM-Omni instead of stable-diffusion.cpp, run the
+[inference server container](../../../docker/inference-server/README.md) and set
+`cuwm_config = "config/cuwm-vllm-omni.toml"`.
 Run the benchmark from the repository root:
 
 ```bash

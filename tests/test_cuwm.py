@@ -20,7 +20,8 @@ from scripts import run_cuwm
 from world_models import CUWM, CUWMPrediction
 from world_models.backends.openai_text import OpenAITextModel
 from world_models.backends.stable_diffusion_image import StableDiffusionImageModel
-from world_models.config import build_cuwm
+from world_models.backends.vllm_omni_image import VLLMOmniImageModel
+from world_models.config import build_cuwm, load_cuwm_config
 
 CANDIDATE_ACTION = (
     '{"function": "click", "args": ' '{"control_label": 15, "coordinate": null, "button": "left"}}'
@@ -684,3 +685,109 @@ def test_build_cuwm_selects_the_configured_prompt_set(
         },
     }
     assert build_cuwm(backends | settings)._prompt_set == prompt_set
+
+
+@pytest.mark.parametrize(
+    "num_inference_steps, guidance_scale, seed, expected_fields",
+    [
+        (4, 1.0, 2026, {"num_inference_steps": b"4", "guidance_scale": b"1.0", "seed": b"2026"}),
+        (0, None, None, {"num_inference_steps": b"0"}),
+        (None, 0.0, None, {"guidance_scale": b"0.0"}),
+        (None, None, 0, {"seed": b"0"}),
+        (None, None, None, {}),
+    ],
+)
+def test_vllm_omni_sends_native_sampling_fields_and_removes_padding(
+    monkeypatch: pytest.MonkeyPatch,
+    screenshot: bytes,
+    num_inference_steps: int | None,
+    guidance_scale: float | None,
+    seed: int | None,
+    expected_fields: dict[str, bytes],
+) -> None:
+    """Send the caller's prompt unchanged with only the configured vLLM-Omni form fields."""
+    encoded_prediction = base64.b64encode(encode_png((32, 32), "green")).decode("ascii")
+    request_count = 0
+
+    def send_response(
+        client: httpx2.Client, request: httpx2.Request, **options: object
+    ) -> httpx2.Response:
+        nonlocal request_count
+        request_count += 1
+        assert request.url == "https://image.test/v1/images/edits"
+        message = BytesParser(policy=policy.default).parsebytes(
+            f"Content-Type: {request.headers['content-type']}\r\n\r\n".encode() + request.read()
+        )
+        fields = {
+            part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
+            for part in message.iter_parts()
+        }
+        assert fields["model"] == b"microsoft/Mage-Flow-Edit-Turbo"
+        assert fields["prompt"] == b"Edit this screenshot"
+        assert fields["size"] == b"32x32"
+        assert fields["response_format"] == b"b64_json"
+        assert fields["output_format"] == b"png"
+        sampling_fields = {name: fields[name] for name in set(fields) & set(expected_fields)}
+        assert sampling_fields == expected_fields
+        assert set(fields) == {
+            "model",
+            "image",
+            "prompt",
+            "size",
+            "n",
+            "response_format",
+            "output_format",
+            *expected_fields,
+        }
+        return httpx2.Response(
+            200, request=request, json={"created": 0, "data": [{"b64_json": encoded_prediction}]}
+        )
+
+    monkeypatch.setenv("CUWM_TEST_API_KEY", "test-key")
+    monkeypatch.setattr(httpx2.Client, "send", send_response)
+    model = VLLMOmniImageModel(
+        model="microsoft/Mage-Flow-Edit-Turbo",
+        base_url="https://image.test/v1",
+        api_key_env="CUWM_TEST_API_KEY",
+        padding_multiple=16,
+        num_inference_steps=num_inference_steps,
+        guidance_scale=guidance_scale,
+        seed=seed,
+    )
+    result = model.generate(screenshot, "Edit this screenshot")
+    with Image.open(BytesIO(result)) as prediction:
+        assert prediction.size == (31, 17)
+        assert prediction.format == "PNG"
+        assert prediction.getpixel((30, 16)) == (0, 128, 0)
+    assert request_count == 1
+
+
+def test_build_cuwm_loads_the_vllm_omni_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build the vLLM-Omni image client with native sampling options from the shipped config."""
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://text.test/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("IMAGE_BASE_URL", "https://image.test/v1")
+    monkeypatch.setenv("IMAGE_API_KEY", "test-key")
+    settings = load_cuwm_config(Path(__file__).parent.parent / "config" / "cuwm-vllm-omni.toml")
+    image_model = build_cuwm(settings)._image_model
+    assert isinstance(image_model, VLLMOmniImageModel)
+    assert image_model.build_edit_request("Edit") == (
+        "Edit",
+        {"num_inference_steps": 4, "guidance_scale": 1.0, "seed": 2026},
+    )
+
+
+def test_build_cuwm_rejects_an_unknown_image_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail clearly when the visual backend identifier is not registered."""
+    monkeypatch.setenv("CUWM_TEST_API_KEY", "test-key")
+    settings = {
+        "text_model": {
+            "backend": "openai_compatible_text",
+            "model": "text-model",
+            "base_url": "https://text.test/v1",
+            "api_key_env": "CUWM_TEST_API_KEY",
+        },
+        "image_model": {"backend": "mage_flow", "model": "image-model"},
+    }
+    with pytest.raises(ValueError, match="Unsupported CUWM visual backend: 'mage_flow'"):
+        build_cuwm(settings)
