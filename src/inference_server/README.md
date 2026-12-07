@@ -7,7 +7,7 @@ runtime.
 
 | Model       | Default                             | Port   | API                                  | Client variable   |
 | ----------- | ----------------------------------- | ------ | ------------------------------------ | ----------------- |
-| `vlm`       | `Qwen/Qwen3-VL-2B-Instruct`         | `8000` | OpenAI Chat Completions              | `OPENAI_BASE_URL` |
+| `vlm`       | `Qwen/Qwen3-VL-8B-Instruct`         | `8000` | OpenAI Chat Completions              | `OPENAI_BASE_URL` |
 | `diffusion` | `black-forest-labs/FLUX.2-klein-4B` | `8001` | OpenAI Image Edits (`/images/edits`) | `IMAGE_BASE_URL`  |
 
 Every backend runs the same runtime,
@@ -89,17 +89,17 @@ variable and its default. Both tables require `model`. Omit `gpu_memory_utilizat
 | `[kaggle]` | `accelerator`      | `NvidiaTeslaT4`                                                        | Kaggle machine shape (two T4 GPUs)                 |
 |            | `hostname`         | `inference-server`                                                     | Tailscale hostname                                 |
 |            | `models`           | `["vlm"]`                                                              | T4 GPUs lack bfloat16 and the memory for FLUX.2    |
-| `[colab]`  | `accelerator`      | `gpu/a100`                                                             | `colab run` accelerator                            |
+| `[colab]`  | `accelerator`      | `gpu/h100`                                                             | `colab run` accelerator                            |
 |            | `hostname`         | `inference-server`                                                     | Tailscale hostname                                 |
 |            | `models`           | `["vlm", "diffusion"]`                                                 | Served models                                      |
 | `[vastai]` | `image`            | `ghcr.io/draklowell/active-belief-world-model/inference-server:latest` | Inference server image                             |
 |            | `gpu`              | `RTX_A6000`                                                            | Vast.ai `gpu_name`                                 |
-|            | `num_gpus`         | `1`                                                                    | GPUs per instance                                  |
+|            | `num_gpus`         | `2`                                                                    | GPUs per instance                                  |
 |            | `disk`             | `100`                                                                  | Disk in GB for the image and weights               |
 |            | `min_cuda_version` | `13.0`                                                                 | Lowest host CUDA version, as required by the image |
 |            | `models`           | `["vlm", "diffusion"]`                                                 | Served models                                      |
 | `[modal]`  | `app_name`         | `abwm-inference-server`                                                | Modal App name, part of both server URLs           |
-|            | `vlm_gpu`          | `L4`                                                                   | GPU of the VLM server                              |
+|            | `vlm_gpu`          | `L40S`                                                                 | GPU of the VLM server                              |
 |            | `diffusion_gpu`    | `L40S`                                                                 | GPU of the diffusion server                        |
 |            | `scaledown_window` | `900`                                                                  | Idle seconds before a container scales down        |
 |            | `startup_timeout`  | `1200`                                                                 | Seconds allowed for a container to start           |
@@ -118,9 +118,12 @@ it does not offer:
 | `vastai` | `RTX_4090`, `RTX_A6000`, `L40S`, `H100_SXM`    | `vastai search offers 'gpu_name=...'`                                          |
 | `modal`  | `T4`, `L4`, `A10`, `L40S`, `A100-80GB`, `H100` | [Modal GPU types](https://modal.com/docs/guide/gpu); `--gpu` sets both servers |
 
-The Qwen3-VL-2B weights use about 4.3 GB and FLUX.2-klein-4B about 16 GB, so serving both on
-one GPU needs about 40 GB or more for a useful KV cache. On a 24 GB GPU, add
-`"--enable-cpu-offload"` to `diffusion.extra_args`, or use two GPUs.
+The Qwen3-VL-8B weights use about 17.5 GB and its KV cache about 8.8 GB at the default
+`max_model_len` of 60,000 tokens, so the VLM alone needs a GPU with more than 24 GB.
+FLUX.2-klein-4B uses about 16 GB, so serving both on one GPU needs about 80 GB, and the VLM
+reserves only 45% of a shared GPU. Otherwise use two GPUs, or lower `max_model_len`. The
+defaults follow from this: an H100 on Colab, two RTX A6000 GPUs on Vast.ai, and an L40S for
+the Modal VLM server.
 
 ### GPU layout
 
@@ -165,8 +168,8 @@ health checks start both servers and keep them warm.
 
 ## Validation status
 
-A Modal smoke test on 2026-12-07 ran the launcher with the default configuration
-(Qwen3-VL-2B on an `L4`, FLUX.2-klein-4B on an `L40S`):
+A Modal smoke test on 2026-12-07 ran the launcher with the configuration that was then the
+default (Qwen3-VL-2B on an `L4`, FLUX.2-klein-4B on an `L40S`):
 
 - With cached image layers, both containers were scheduled within 35 seconds. The VLM loaded
   4.24 GiB of weights, kept a KV cache of 125,552 tokens, and was healthy 2 minutes 45

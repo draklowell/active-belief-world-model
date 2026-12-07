@@ -23,7 +23,7 @@ MODEL_NAMES = ("vlm", "diffusion")
 DEFAULT_SETTINGS = {
     "HOST": "0.0.0.0",
     "API_KEY": "",
-    "VLM_MODEL": "Qwen/Qwen3-VL-2B-Instruct",
+    "VLM_MODEL": "Qwen/Qwen3-VL-8B-Instruct",
     "VLM_SERVED_MODEL_NAME": "qwen3-vl",
     "VLM_PORT": "8000",
     "VLM_MAX_MODEL_LEN": "60000",

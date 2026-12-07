@@ -1,7 +1,7 @@
 image = "vllm/vllm-omni:v0.30.0"
 
 [vlm]
-model = "Qwen/Qwen3-VL-2B-Instruct"
+model = "Qwen/Qwen3-VL-8B-Instruct"
 served_model_name = "qwen3-vl"
 max_model_len = 60000
 enforce_eager = true
@@ -18,21 +18,21 @@ hostname = "inference-server"
 models = ["vlm"]
 
 [colab]
-accelerator = "gpu/a100"
+accelerator = "gpu/h100"
 hostname = "inference-server"
 models = ["vlm", "diffusion"]
 
 [vastai]
 image = "ghcr.io/draklowell/active-belief-world-model/inference-server:latest"
 gpu = "RTX_A6000"
-num_gpus = 1
+num_gpus = 2
 disk = 100
 min_cuda_version = 13.0
 models = ["vlm", "diffusion"]
 
 [modal]
 app_name = "abwm-inference-server"
-vlm_gpu = "L4"
+vlm_gpu = "L40S"
 diffusion_gpu = "L40S"
 scaledown_window = 900
 startup_timeout = 1200
