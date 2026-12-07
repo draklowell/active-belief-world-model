@@ -234,14 +234,15 @@ requirements.
 
 `vllm_omni_image` targets the vLLM-Omni Image Edits endpoint served by
 `vllm serve <model> --omni`, for example by the
-[inference server container](../../docker/inference-server/README.md).
+[inference server launcher](../inference_server/README.md) on any of its GPU backends.
 `config/cuwm-vllm-omni.toml` configures it with the Qwen3-VL text model and
-MageFlowEdit-Turbo:
+FLUX.2-klein-4B, served as `flux2-klein`, with the 4 steps and guidance 1.0 of its
+model card:
 
 ```toml
 [image_model]
 backend = "vllm_omni_image"
-model = "microsoft/Mage-Flow-Edit-Turbo"
+model = "flux2-klein"
 num_inference_steps = 4
 guidance_scale = 1.0
 seed = 2026
