@@ -57,6 +57,30 @@ class StableDiffusionImageModel:
             timeout=timeout,
         )
 
+    def build_edit_request(self, prompt: str) -> tuple[str, dict[str, object]]:
+        """Encode configured sampling controls for the stable-diffusion.cpp edit endpoint.
+
+        Args:
+            prompt: Image-editing instruction supplied by the caller.
+
+        Returns:
+            The prompt with any `<sd_cpp_extra_args>` block appended, and an empty mapping of
+            additional multipart form fields.
+        """
+        sample_params: dict[str, object] = {}
+        if self.steps is not None:
+            sample_params["sample_steps"] = self.steps
+        if self.cfg is not None:
+            sample_params["guidance"] = {"txt_cfg": self.cfg, "img_cfg": self.cfg}
+        extra_params: dict[str, object] = {}
+        if sample_params:
+            extra_params["sample_params"] = sample_params
+        if self.seed is not None:
+            extra_params["seed"] = self.seed
+        if extra_params:
+            prompt += f"<sd_cpp_extra_args>{json.dumps(extra_params)}</sd_cpp_extra_args>"
+        return prompt, {}
+
     @backoff.on_exception(
         backoff.constant,
         (SSLError, RateLimitError, BadRequestError, InternalServerError, APIConnectionError),
@@ -92,18 +116,7 @@ class StableDiffusionImageModel:
         )
         image_buffer = BytesIO()
         image.save(image_buffer, format="PNG")
-        sample_params: dict[str, object] = {}
-        if self.steps is not None:
-            sample_params["sample_steps"] = self.steps
-        if self.cfg is not None:
-            sample_params["guidance"] = {"txt_cfg": self.cfg, "img_cfg": self.cfg}
-        extra_params: dict[str, object] = {}
-        if sample_params:
-            extra_params["sample_params"] = sample_params
-        if self.seed is not None:
-            extra_params["seed"] = self.seed
-        if extra_params:
-            prompt += f"<sd_cpp_extra_args>{json.dumps(extra_params)}</sd_cpp_extra_args>"
+        request_prompt, extra_fields = self.build_edit_request(prompt)
         logger.info("Requesting image edit from %s", self.model)
         size = f"{padded_width}x{padded_height}"
         with span(
@@ -112,18 +125,20 @@ class StableDiffusionImageModel:
             inputs={
                 "model": self.model,
                 "image": image_buffer.getvalue(),
-                "prompt": prompt,
+                "prompt": request_prompt,
                 "size": size,
+                **extra_fields,
             },
         ) as edit_span:
             response = self.client.images.edit(
                 model=self.model,
                 image=("screenshot.png", image_buffer.getvalue(), "image/png"),
-                prompt=prompt,
+                prompt=request_prompt,
                 size=size,
                 n=1,
                 response_format="b64_json",
                 output_format="png",
+                extra_body=extra_fields,
             )
             if not response.data or not response.data[0].b64_json:
                 raise ValueError(

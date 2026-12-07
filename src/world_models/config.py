@@ -4,7 +4,13 @@ from typing import Any
 
 from world_models.backends.openai_text import OpenAITextModel
 from world_models.backends.stable_diffusion_image import StableDiffusionImageModel
+from world_models.backends.vllm_omni_image import VLLMOmniImageModel
 from world_models.cuwm import CUWM, PAPER_PROMPT_SET
+
+IMAGE_BACKENDS: dict[str, type[StableDiffusionImageModel]] = {
+    "stable_diffusion_image": StableDiffusionImageModel,
+    "vllm_omni_image": VLLMOmniImageModel,
+}
 
 
 def load_cuwm_config(path: str | Path) -> dict[str, Any]:
@@ -32,8 +38,9 @@ def build_cuwm(settings: dict[str, Any]) -> CUWM:
         settings: Mapping of backend names and constructor options from load_cuwm_config.
 
     Returns:
-        CUWM with separate OpenAI-compatible text and stable-diffusion.cpp image clients, using
-        the configured prompt set or the paper prompts when prompt_set is omitted.
+        CUWM with separate OpenAI-compatible text and image clients, where the image client
+        targets stable-diffusion.cpp or vLLM-Omni, using the configured prompt set or the paper
+        prompts when prompt_set is omitted.
     """
     text_settings = settings["text_model"].copy()
     image_settings = settings["image_model"].copy()
@@ -41,10 +48,10 @@ def build_cuwm(settings: dict[str, Any]) -> CUWM:
     image_backend = image_settings.pop("backend", None)
     if text_backend != "openai_compatible_text":
         raise ValueError(f"Unsupported CUWM textual backend: {text_backend!r}.")
-    if image_backend != "stable_diffusion_image":
+    if image_backend not in IMAGE_BACKENDS:
         raise ValueError(f"Unsupported CUWM visual backend: {image_backend!r}.")
     return CUWM(
         text_model=OpenAITextModel(**text_settings),
-        image_model=StableDiffusionImageModel(**image_settings),
+        image_model=IMAGE_BACKENDS[image_backend](**image_settings),
         prompt_set=settings.get("prompt_set", PAPER_PROMPT_SET),
     )
