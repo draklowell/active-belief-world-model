@@ -14,12 +14,12 @@ Every backend runs the same runtime,
 [`docker/inference-server/serve.py`](../../docker/inference-server/serve.py), which starts
 `vllm serve` for the VLM and `vllm serve --omni` for the diffusion model:
 
-| Backend  | Where `serve.py` runs                                                 | Client access                 |
-| -------- | --------------------------------------------------------------------- | ----------------------------- |
-| `kaggle` | Script kernel that installs `vllm` and `vllm-omni` with pip           | Tailscale, `http://<host>:<port>` |
-| `colab`  | `colab run` session that installs `vllm` and `vllm-omni` with pip     | Tailscale, `http://<host>:<port>` |
-| `vastai` | Entrypoint of the [inference server image](../../docker/inference-server/README.md) | Public IP and mapped ports |
-| `modal`  | One Modal Server per model, each on its own GPU, from the same base image | HTTPS URLs from Modal |
+| Backend  | Where `serve.py` runs                                                               | Client access                     |
+| -------- | ----------------------------------------------------------------------------------- | --------------------------------- |
+| `kaggle` | Script kernel that installs `vllm` and `vllm-omni` with pip                         | Tailscale, `http://<host>:<port>` |
+| `colab`  | `colab run` session that installs `vllm` and `vllm-omni` with pip                   | Tailscale, `http://<host>:<port>` |
+| `vastai` | Entrypoint of the [inference server image](../../docker/inference-server/README.md) | Public IP and mapped ports        |
+| `modal`  | One Modal Server per model, each on its own GPU, from the same base image           | HTTPS URLs from Modal             |
 
 ## Launch
 
@@ -43,16 +43,16 @@ IMAGE_BASE_URL=<logged IMAGE_BASE_URL>
 IMAGE_API_KEY=<INFERENCE_SERVER_API_KEY>
 ```
 
-| Option            | Default                         | Purpose                                                              |
-| ----------------- | ------------------------------- | -------------------------------------------------------------------- |
-| `--backend`       | required                        | `kaggle`, `colab`, `vastai`, or `modal`                              |
-| `--config`        | `config/inference-server.toml`  | Inference server configuration                                       |
-| `--gpu`           | the backend table               | GPU in the backend's own naming, see [GPUs](#gpus)                    |
-| `--num-gpus`      | `vastai.num_gpus`               | Vast.ai GPU count                                                    |
-| `--models`        | the backend table's `models`    | `vlm`, `diffusion`, or both                                          |
-| `--session`       | `inference-server`              | Kaggle kernel slug, Colab session name, or Vast.ai instance label    |
-| `--deploy`        | off                             | Deploy a persistent Modal app instead of an ephemeral one            |
-| `--poll-interval` | `30`                            | Seconds between status and health checks                             |
+| Option            | Default                        | Purpose                                                           |
+| ----------------- | ------------------------------ | ----------------------------------------------------------------- |
+| `--backend`       | required                       | `kaggle`, `colab`, `vastai`, or `modal`                           |
+| `--config`        | `config/inference-server.toml` | Inference server configuration                                    |
+| `--gpu`           | the backend table              | GPU in the backend's own naming, see [GPUs](#gpus)                |
+| `--num-gpus`      | `vastai.num_gpus`              | Vast.ai GPU count                                                 |
+| `--models`        | the backend table's `models`   | `vlm`, `diffusion`, or both                                       |
+| `--session`       | `inference-server`             | Kaggle kernel slug, Colab session name, or Vast.ai instance label |
+| `--deploy`        | off                            | Deploy a persistent Modal app instead of an ephemeral one         |
+| `--poll-interval` | `30`                           | Seconds between status and health checks                          |
 
 The plain Qwen3-VL agent needs only `vlm`. The CUWM agent needs both models.
 
@@ -61,11 +61,11 @@ The plain Qwen3-VL agent needs only `vlm`. The CUWM agent needs both models.
 The launcher reads secrets with `decouple` from the environment or `.env` and passes them
 to the servers. They are never written to the configuration.
 
-| Variable                   | Purpose                                                                    |
-| -------------------------- | -------------------------------------------------------------------------- |
-| `INFERENCE_SERVER_API_KEY` | Bearer key required by both servers; required for Vast.ai's public ports   |
-| `HF_TOKEN`                 | Hugging Face token for gated or private models                             |
-| `TAILSCALE_AUTH_KEY`       | Tailscale auth key with which Kaggle and Colab kernels join the tailnet    |
+| Variable                   | Purpose                                                                  |
+| -------------------------- | ------------------------------------------------------------------------ |
+| `INFERENCE_SERVER_API_KEY` | Bearer key required by both servers; required for Vast.ai's public ports |
+| `HF_TOKEN`                 | Hugging Face token for gated or private models                           |
+| `TAILSCALE_AUTH_KEY`       | Tailscale auth key with which Kaggle and Colab kernels join the tailnet  |
 
 ## Configuration
 
@@ -84,38 +84,38 @@ variable and its default. Both tables require `model`. Omit `gpu_memory_utilizat
 `tensor_parallel_size`, and the device options to use the automatic [GPU layout](#gpu-layout).
 `extra_args` lists additional `vllm serve` arguments, such as `["--enable-cpu-offload"]`.
 
-| Table      | Key                | Default                                                        | Purpose                                         |
-| ---------- | ------------------ | -------------------------------------------------------------- | ----------------------------------------------- |
-| `[kaggle]` | `accelerator`      | `NvidiaTeslaT4`                                                | Kaggle machine shape (two T4 GPUs)              |
-|            | `hostname`         | `inference-server`                                             | Tailscale hostname                              |
-|            | `models`           | `["vlm"]`                                                      | T4 GPUs lack bfloat16 and the memory for FLUX.2 |
-| `[colab]`  | `accelerator`      | `gpu/a100`                                                     | `colab run` accelerator                         |
-|            | `hostname`         | `inference-server`                                             | Tailscale hostname                              |
-|            | `models`           | `["vlm", "diffusion"]`                                         | Served models                                   |
-| `[vastai]` | `image`            | `ghcr.io/draklowell/active-belief-world-model/inference-server:latest` | Inference server image                  |
-|            | `gpu`              | `RTX_A6000`                                                    | Vast.ai `gpu_name`                              |
-|            | `num_gpus`         | `1`                                                            | GPUs per instance                               |
-|            | `disk`             | `100`                                                          | Disk in GB for the image and weights            |
-|            | `min_cuda_version` | `13.0`                                                         | Lowest host CUDA version, as required by the image |
-|            | `models`           | `["vlm", "diffusion"]`                                         | Served models                                   |
-| `[modal]`  | `app_name`         | `abwm-inference-server`                                        | Modal App name, part of both server URLs        |
-|            | `vlm_gpu`          | `L4`                                                           | GPU of the VLM server                           |
-|            | `diffusion_gpu`    | `L40S`                                                         | GPU of the diffusion server                     |
-|            | `scaledown_window` | `900`                                                          | Idle seconds before a container scales down     |
-|            | `startup_timeout`  | `1200`                                                         | Seconds allowed for a container to start        |
-|            | `max_containers`   | `1`                                                            | Containers per server; raise for parallel runs  |
-|            | `models`           | `["vlm", "diffusion"]`                                         | Servers reported and kept warm by the launcher  |
+| Table      | Key                | Default                                                                | Purpose                                            |
+| ---------- | ------------------ | ---------------------------------------------------------------------- | -------------------------------------------------- |
+| `[kaggle]` | `accelerator`      | `NvidiaTeslaT4`                                                        | Kaggle machine shape (two T4 GPUs)                 |
+|            | `hostname`         | `inference-server`                                                     | Tailscale hostname                                 |
+|            | `models`           | `["vlm"]`                                                              | T4 GPUs lack bfloat16 and the memory for FLUX.2    |
+| `[colab]`  | `accelerator`      | `gpu/a100`                                                             | `colab run` accelerator                            |
+|            | `hostname`         | `inference-server`                                                     | Tailscale hostname                                 |
+|            | `models`           | `["vlm", "diffusion"]`                                                 | Served models                                      |
+| `[vastai]` | `image`            | `ghcr.io/draklowell/active-belief-world-model/inference-server:latest` | Inference server image                             |
+|            | `gpu`              | `RTX_A6000`                                                            | Vast.ai `gpu_name`                                 |
+|            | `num_gpus`         | `1`                                                                    | GPUs per instance                                  |
+|            | `disk`             | `100`                                                                  | Disk in GB for the image and weights               |
+|            | `min_cuda_version` | `13.0`                                                                 | Lowest host CUDA version, as required by the image |
+|            | `models`           | `["vlm", "diffusion"]`                                                 | Served models                                      |
+| `[modal]`  | `app_name`         | `abwm-inference-server`                                                | Modal App name, part of both server URLs           |
+|            | `vlm_gpu`          | `L4`                                                                   | GPU of the VLM server                              |
+|            | `diffusion_gpu`    | `L40S`                                                                 | GPU of the diffusion server                        |
+|            | `scaledown_window` | `900`                                                                  | Idle seconds before a container scales down        |
+|            | `startup_timeout`  | `1200`                                                                 | Seconds allowed for a container to start           |
+|            | `max_containers`   | `1`                                                                    | Containers per server; raise for parallel runs     |
+|            | `models`           | `["vlm", "diffusion"]`                                                 | Servers reported and kept warm by the launcher     |
 
 ### GPUs
 
 GPU names are passed through in each backend's own vocabulary, and the backend rejects names
 it does not offer:
 
-| Backend  | Examples                                     | Reference                                                         |
-| -------- | -------------------------------------------- | ----------------------------------------------------------------- |
-| `kaggle` | `NvidiaTeslaT4`, `NvidiaTeslaP100`           | Kaggle `machine_shape` values                                     |
-| `colab`  | `gpu/t4`, `gpu/l4`, `gpu/a100`, `gpu/h100`   | `colab run --help`                                                |
-| `vastai` | `RTX_4090`, `RTX_A6000`, `L40S`, `H100_SXM`  | `vastai search offers 'gpu_name=...'`                             |
+| Backend  | Examples                                       | Reference                                                                      |
+| -------- | ---------------------------------------------- | ------------------------------------------------------------------------------ |
+| `kaggle` | `NvidiaTeslaT4`, `NvidiaTeslaP100`             | Kaggle `machine_shape` values                                                  |
+| `colab`  | `gpu/t4`, `gpu/l4`, `gpu/a100`, `gpu/h100`     | `colab run --help`                                                             |
+| `vastai` | `RTX_4090`, `RTX_A6000`, `L40S`, `H100_SXM`    | `vastai search offers 'gpu_name=...'`                                          |
 | `modal`  | `T4`, `L4`, `A10`, `L40S`, `A100-80GB`, `H100` | [Modal GPU types](https://modal.com/docs/guide/gpu); `--gpu` sets both servers |
 
 The Qwen3-VL-2B weights use about 4.3 GB and FLUX.2-klein-4B about 16 GB, so serving both on
