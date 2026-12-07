@@ -93,8 +93,8 @@ variable and its default. Both tables require `model`. Omit `gpu_memory_utilizat
 |            | `hostname`         | `inference-server`                                                     | Tailscale hostname                                 |
 |            | `models`           | `["vlm", "diffusion"]`                                                 | Served models                                      |
 | `[vastai]` | `image`            | `ghcr.io/draklowell/active-belief-world-model/inference-server:latest` | Inference server image                             |
-|            | `gpu`              | `RTX_A6000`                                                            | Vast.ai `gpu_name`                                 |
-|            | `num_gpus`         | `2`                                                                    | GPUs per instance                                  |
+|            | `gpu`              | `RTX_PRO_6000_WS`                                                      | Vast.ai `gpu_name`                                 |
+|            | `num_gpus`         | `1`                                                                    | GPUs per instance                                  |
 |            | `disk`             | `100`                                                                  | Disk in GB for the image and weights               |
 |            | `min_cuda_version` | `13.0`                                                                 | Lowest host CUDA version, as required by the image |
 |            | `models`           | `["vlm", "diffusion"]`                                                 | Served models                                      |
@@ -122,8 +122,8 @@ The Qwen3-VL-8B weights use about 17.5 GB and its KV cache about 8.8 GB at the d
 `max_model_len` of 60,000 tokens, so the VLM alone needs a GPU with more than 24 GB.
 FLUX.2-klein-4B uses about 16 GB, so serving both on one GPU needs about 80 GB, and the VLM
 reserves only 45% of a shared GPU. Otherwise use two GPUs, or lower `max_model_len`. The
-defaults follow from this: an H100 on Colab, two RTX A6000 GPUs on Vast.ai, and an L40S for
-the Modal VLM server.
+defaults follow from this: an H100 on Colab, a 96 GB RTX PRO 6000 on Vast.ai, and an L40S
+for the Modal VLM server.
 
 ### GPU layout
 

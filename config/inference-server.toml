@@ -24,8 +24,8 @@ models = ["vlm", "diffusion"]
 
 [vastai]
 image = "ghcr.io/draklowell/active-belief-world-model/inference-server:latest"
-gpu = "RTX_A6000"
-num_gpus = 2
+gpu = "RTX_PRO_6000_WS"
+num_gpus = 1
 disk = 100
 min_cuda_version = 13.0
 models = ["vlm", "diffusion"]
