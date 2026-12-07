@@ -25,7 +25,7 @@ DOCKERFILE_PATH = REPO_ROOT / "docker" / "inference-server" / "Dockerfile"
 SETTINGS = {
     "image": "vllm/vllm-omni:v0.30.0",
     "vlm": {
-        "model": "Qwen/Qwen3-VL-2B-Instruct",
+        "model": "Qwen/Qwen3-VL-8B-Instruct",
         "served_model_name": "qwen3-vl",
         "max_model_len": 60000,
         "enforce_eager": True,
@@ -102,10 +102,10 @@ class TestReadSettings:
         self, serve: ModuleType, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("VLM_GPU_MEMORY_UTILIZATION", "0.3")
-        monkeypatch.setenv("VLM_MODEL", "Qwen/Qwen3-VL-8B-Instruct")
+        monkeypatch.setenv("VLM_MODEL", "Qwen/Qwen3-VL-4B-Instruct")
         settings = serve.read_settings(["vlm", "diffusion"], 1)
         assert settings["VLM_GPU_MEMORY_UTILIZATION"] == "0.3"
-        assert settings["VLM_MODEL"] == "Qwen/Qwen3-VL-8B-Instruct"
+        assert settings["VLM_MODEL"] == "Qwen/Qwen3-VL-4B-Instruct"
 
 
 class TestBuildCommands:
@@ -113,7 +113,7 @@ class TestBuildCommands:
         assert serve.build_vlm_command(server_settings) == [
             "vllm",
             "serve",
-            "Qwen/Qwen3-VL-2B-Instruct",
+            "Qwen/Qwen3-VL-8B-Instruct",
             "--host",
             "0.0.0.0",
             "--port",
@@ -213,7 +213,7 @@ class TestSettings:
         )
         assert environment == {
             "MODELS": "vlm,diffusion",
-            "VLM_MODEL": "Qwen/Qwen3-VL-2B-Instruct",
+            "VLM_MODEL": "Qwen/Qwen3-VL-8B-Instruct",
             "VLM_SERVED_MODEL_NAME": "qwen3-vl",
             "VLM_MAX_MODEL_LEN": "60000",
             "VLM_ENFORCE_EAGER": "true",

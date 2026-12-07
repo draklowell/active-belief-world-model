@@ -4,7 +4,7 @@ This image serves the two CUWM inference endpoints from one container:
 
 | Server    | Command                               | Default model                       | Port   | API                                  |
 | --------- | ------------------------------------- | ----------------------------------- | ------ | ------------------------------------ |
-| VLM       | `vllm serve <VLM_MODEL>`              | `Qwen/Qwen3-VL-2B-Instruct`         | `8000` | OpenAI Chat Completions              |
+| VLM       | `vllm serve <VLM_MODEL>`              | `Qwen/Qwen3-VL-8B-Instruct`         | `8000` | OpenAI Chat Completions              |
 | Diffusion | `vllm serve <DIFFUSION_MODEL> --omni` | `black-forest-labs/FLUX.2-klein-4B` | `8001` | OpenAI Image Edits (`/images/edits`) |
 
 It is based on the official `vllm/vllm-omni` image, pinned through the
@@ -28,7 +28,7 @@ these variables from `config/inference-server.toml`.
 | `HF_TOKEN`                       | unset                               | Hugging Face token for gated or private models           |
 | `HOST`                           | `0.0.0.0`                           | Bind address of both servers                             |
 | `API_KEY`                        | unset                               | Bearer key required by both servers when set             |
-| `VLM_MODEL`                      | `Qwen/Qwen3-VL-2B-Instruct`         | Hugging Face identifier of the VLM                       |
+| `VLM_MODEL`                      | `Qwen/Qwen3-VL-8B-Instruct`         | Hugging Face identifier of the VLM                       |
 | `VLM_SERVED_MODEL_NAME`          | `qwen3-vl`                          | Model name clients send to the VLM                       |
 | `VLM_PORT`                       | `8000`                              | VLM port                                                 |
 | `VLM_MAX_MODEL_LEN`              | `60000`                             | VLM context length in tokens                             |
