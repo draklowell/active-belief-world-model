@@ -58,7 +58,7 @@ Each call to `predict` performs one step:
    1. `Δ_i(t) ~ P(Δ | s(t), a_i(t))` with the CUWM textual stage, served by the
       same Qwen3-VL endpoint (`OPENAI_BASE_URL`) as the policy.
    2. `s_i(t+1) ~ P(s | s(t), Δ_i(t))` with the CUWM visual stage, served by
-      MageFlowEdit-Turbo on stable-diffusion.cpp (`IMAGE_BASE_URL`).
+      FLUX.2-klein-4B on vLLM-Omni (`IMAGE_BASE_URL`).
 4. Select `j ~ P(1..N | {a_i(t), s_i(t+1)} for i = 1..N, {a(k), s(k)} for t - K <= k <= t, g)`
    with the adapted [action selection prompt](../../prompts/templates/cuwm-qwen3vl/action_selection.j2)
    as the system prompt. The user message contains the same history, `s(t)`, and each
@@ -230,12 +230,13 @@ contains the agent options. Omitted keys use the defaults below.
 | `num_options`     | `5`                  | `N`, candidates requested per step                               |
 | `cuwm_config`     | `"config/cuwm.toml"` | CUWM TOML configuration; its `prompt_set` becomes `cuwm-qwen3vl` |
 
-The policy client reads `OPENAI_BASE_URL` and `OPENAI_API_KEY`. CUWM reads the
-endpoints configured in `config/cuwm.toml`, by default `OPENAI_BASE_URL` for the
-textual stage and `IMAGE_BASE_URL` with `IMAGE_API_KEY` for the visual stage.
-To serve MageFlowEdit-Turbo with vLLM-Omni instead of stable-diffusion.cpp, run the
-[inference server container](../../../docker/inference-server/README.md) and set
-`cuwm_config = "config/cuwm-vllm-omni.toml"`.
+The policy client reads `OPENAI_BASE_URL` and `OPENAI_API_KEY`. The shipped agent
+configuration sets `cuwm_config = "config/cuwm-vllm-omni.toml"`, whose textual stage uses
+`OPENAI_BASE_URL` and whose visual stage uses `IMAGE_BASE_URL` with `IMAGE_API_KEY`. The
+[inference server launcher](../../inference_server/README.md) serves both endpoints on
+Kaggle, Colab, Vast.ai, or Modal. The paper's MageFlowEdit-Turbo is no longer available on
+Hugging Face and cannot be loaded by vLLM-Omni, so the server edits images with
+FLUX.2-klein-4B. `config/cuwm.toml` keeps the stable-diffusion.cpp setup.
 Run the benchmark from the repository root:
 
 ```bash
