@@ -93,3 +93,27 @@ class TestComputerUseTool:
 
     def test_unknown_action_has_no_commands(self) -> None:
         assert convert_tool_call_to_pyautogui({"action": "fly"}, "relative", (1, 1), (1, 1)) == []
+
+    @pytest.mark.parametrize(
+        ("coordinate_type", "arguments", "expected"),
+        [
+            ("relative", {"pixels": 3}, "pyautogui.scroll(3)"),
+            (
+                "absolute",
+                {"pixels": -6, "coordinate": [640, 680]},
+                "pyautogui.moveTo(960, 540); pyautogui.scroll(-6)",
+            ),
+            (
+                "relative",
+                {"pixels": -8, "coordinate": [201, 175], "pointer_path": [[302, 262]]},
+                "pyautogui.moveTo(580, 283); pyautogui.moveTo(386, 189); pyautogui.scroll(-8)",
+            ),
+        ],
+    )
+    def test_scroll_preserves_pointer_moves_in_one_environment_step(
+        self, coordinate_type: str, arguments: dict, expected: str
+    ) -> None:
+        """Scale pointer coordinates and execute the scroll in the same environment step."""
+        assert convert_tool_call_to_pyautogui(
+            {"action": "scroll"} | arguments, coordinate_type, (1920, 1080), (1280, 1360)
+        ) == [expected]

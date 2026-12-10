@@ -1,10 +1,11 @@
 from collections import Counter
+from pathlib import PurePosixPath
 
 import polars as pl
 
 from agentnet import scan_jsonl
 from training.actions import action_function_name, convert_agentnet_action
-from training.config import CANONICAL_COLUMNS, AgentNetSource, ManifestSource
+from training.config import CANONICAL_COLUMNS, AgentNetSource, CuwmExportSource, ManifestSource
 from training.manifest import (
     MANIFEST_SCHEMA,
     OPTIONAL_TEXT_COLUMNS,
@@ -12,6 +13,8 @@ from training.manifest import (
     canonicalize_records,
     read_records,
 )
+from training.splits import SPLIT_NAMES
+from world_models.cuwm import render_image_edit_prompt
 
 
 def build_agentnet_transitions(trajectories: pl.LazyFrame) -> pl.DataFrame:
@@ -122,7 +125,91 @@ def attach_labels(
     return joined.select(CANONICAL_COLUMNS), statistics
 
 
-def load_source_transitions(source: ManifestSource | AgentNetSource) -> tuple[pl.DataFrame, dict]:
+def load_cuwm_export(source: CuwmExportSource) -> tuple[pl.DataFrame, dict]:
+    """Load the original textual labels alongside their image pairs and AgentNet context.
+
+    Join the two exports on sample ID within each split, then verify the frame filenames
+    against consecutive AgentNet steps. Preserve the source split and let the canonical
+    validator reject actions the agent cannot represent.
+
+    Args:
+        source: Export and AgentNet locations, image variant, and provenance.
+
+    Returns:
+        Canonical records with the original split, and action conversion counts.
+    """
+    export_splits = []
+    for split in SPLIT_NAMES:
+        visual = read_records(source.export_root / "image" / f"{split}.jsonl")
+        textual = read_records(source.export_root / "text" / f"{split}.jsonl")
+        if visual.is_empty() and textual.is_empty():
+            continue
+        if visual.is_empty() or textual.is_empty() or set(visual["id"]) != set(textual["id"]):
+            raise ValueError(f"Text and image sample IDs differ in {split}.")
+        paired = visual.join(
+            textual.select("id", pl.col("image").alias("text_image"), "response"),
+            on="id",
+            validate="1:1",
+        )
+        export_splits.append(paired.with_columns(pl.lit(split).alias("split")))
+    if not export_splits:
+        raise ValueError(f"No image annotations in {source.export_root / 'image'}.")
+    exports = pl.concat(export_splits)
+    exports = (
+        exports.rename({"id": "sample_id"})
+        .with_columns(
+            pl.col("sample_id")
+            .str.extract_groups(r"^(?<trajectory_id>[^/]+)/(?<step_id>[0-9]+)$")
+            .alias("identity")
+        )
+        .unnest("identity")
+        .with_columns(pl.col("step_id").cast(pl.Int64))
+    )
+    trajectories = scan_jsonl(source.trajectories).filter(
+        pl.col("task_id").is_in(exports["trajectory_id"].drop_nulls().implode())
+    )
+    pairs = build_agentnet_transitions(trajectories)
+    exports = exports.join(pairs, on=["trajectory_id", "step_id"], how="left", validate="1:1")
+    current_frames = set(exports["source_image"])
+    records = []
+    for row in exports.iter_rows(named=True):
+        current, following = row["current_screenshot"], row["next_screenshot"]
+        if (
+            not current
+            or not following
+            or row["source_image"] != f"edit_images/{current}"
+            or row["target_image"] != f"edit_images/{following}"
+            or row["text_image"] != f"text_images/{current}"
+            or any(PurePosixPath(name).name != name for name in (current, following))
+        ):
+            raise ValueError(f"AgentNet screenshot identity mismatch for {row['sample_id']}.")
+        label = row["response"]
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError(f"Missing transition label for {row['sample_id']}.")
+        if render_image_edit_prompt("cuwm-qwen3vl", label) != row["prompt"]:
+            raise ValueError(f"Text and image labels disagree for {row['sample_id']}.")
+        current_path, next_path = row["source_image"], row["target_image"]
+        if source.image_variant == "text":
+            current_path = row["text_image"]
+            if next_path in current_frames:
+                next_path = f"text_images/{following}"
+        records.append(
+            row
+            | {
+                "current_screenshot": current_path,
+                "next_screenshot": next_path,
+                "text_description": label,
+                "label_source": source.label_source,
+            }
+        )
+    converted, statistics = convert_agentnet_actions(pl.DataFrame(records))
+    canonical = canonicalize_records(converted, {}, source.source_name)
+    return canonical.with_columns(converted["split"]), {"records": len(records)} | statistics
+
+
+def load_source_transitions(
+    source: ManifestSource | AgentNetSource | CuwmExportSource,
+) -> tuple[pl.DataFrame, dict]:
     """Load canonical transitions using the configured source adapter.
 
     Args:
@@ -136,6 +223,8 @@ def load_source_transitions(source: ManifestSource | AgentNetSource) -> tuple[pl
         records = read_records(source.path)
         transitions = canonicalize_records(records, source.columns, source.source_name)
         return transitions, {"records": records.height}
+    if isinstance(source, CuwmExportSource):
+        return load_cuwm_export(source)
     trajectories = scan_jsonl(source.trajectories)
     steps = trajectories.select(pl.col("traj").list.len().sum()).collect().item()
     pairs = build_agentnet_transitions(trajectories)

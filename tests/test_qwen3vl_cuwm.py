@@ -120,7 +120,7 @@ def agent(
 @pytest.fixture
 def computer_use_tool() -> dict:
     """Render the relative-coordinate `computer_use` tool definition."""
-    return build_computer_use_tool("relative", 1000, 1000)
+    return build_computer_use_tool("relative", 1000, 1000, allow_scroll_path=True)
 
 
 @pytest.fixture
@@ -267,6 +267,27 @@ def test_predict_simulates_every_candidate_and_executes_the_selected_one(
     ]
     assert agent.actions == [CANDIDATES[0]["tool_call"]]
     assert len(agent.screenshots) == 1
+
+
+def test_selected_scroll_path_is_supplied_to_the_world_model_and_executor(
+    agent: Qwen3VLCUWMAgent,
+    observation: dict,
+    world_model_backends: tuple[TextModel, ImageModel],
+) -> None:
+    """Use the same ordered scroll action for transition prediction and execution."""
+    text_model, _ = world_model_backends
+    option = option_with(
+        "scroll", {"coordinate": [201, 175], "pixels": -8, "pointer_path": [[302, 262]]}
+    )
+    responses = [completion(json.dumps([option])), completion('{"action_idx": 1}')]
+    with patch.object(agent._client.chat.completions, "create", side_effect=responses):
+        _, actions = agent.predict("Scroll down", observation)
+
+    assert agent.actions == [option["tool_call"]]
+    assert json.dumps(option["tool_call"]) in text_model.prompts[0]
+    assert actions == [
+        "pyautogui.moveTo(302, 262); pyautogui.moveTo(201, 175); pyautogui.scroll(-8)"
+    ]
 
 
 def test_history_includes_executed_actions_within_the_window(
@@ -473,6 +494,8 @@ def option_with(name: object, arguments: object) -> dict:
         ("middle_click", {"coordinate": [1, 2]}),
         ("double_click", {"coordinate": [1, 2]}),
         ("scroll", {"pixels": -5}),
+        ("scroll", {"pixels": -5, "coordinate": [1, 2]}),
+        ("scroll", {"pixels": -5, "coordinate": [1, 2], "pointer_path": [[3, 4]]}),
         ("wait", {}),
         ("wait", {"time": 2.5}),
         ("terminate", {"status": "failure"}),
@@ -512,6 +535,10 @@ def test_valid_arguments_for_every_action(
         ("scroll", {}),
         ("scroll", {"pixels": "5"}),
         ("scroll", {"pixels": True}),
+        ("scroll", {"pixels": 2, "pointer_path": [[3, 4]]}),
+        ("scroll", {"pixels": 2, "coordinate": [1, 2], "pointer_path": [[1000, 4]]}),
+        ("scroll", {"pixels": 2, "coordinate": [1, 2], "pointer_path": [[3]]}),
+        ("left_click", {"coordinate": [1, 2], "pointer_path": [[3, 4]]}),
         ("wait", {"time": -1}),
         ("terminate", {}),
         ("terminate", {"status": "done"}),

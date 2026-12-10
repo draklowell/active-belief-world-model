@@ -142,6 +142,26 @@ class AgentNetSource(ConfigTable):
         return join_on
 
 
+class CuwmExportSource(ConfigTable):
+    """The CUWM annotation export joined against pinned AgentNet trajectory metadata.
+
+    Attributes:
+        format: Source adapter identifier.
+        export_root: Directory containing the text and image JSONL splits.
+        trajectories: Pinned AgentNet Ubuntu trajectories JSONL.
+        image_variant: Keep original current images for text or paired edit images for vision.
+        source_name: AgentNet revision provenance.
+        label_source: Immutable annotation export provenance.
+    """
+
+    format: Literal["cuwm_export"]
+    export_root: Path
+    trajectories: Path
+    image_variant: Literal["text", "edit"]
+    source_name: str
+    label_source: str
+
+
 class SplitFractions(ConfigTable):
     """Target shares of trajectories assigned to each split.
 
@@ -177,7 +197,7 @@ class DataPreparationConfig(ConfigTable):
         decode_images: Fully decode every screenshot instead of reading only its header.
         workers: Number of threads used to inspect screenshots.
         source: Source adapter and its options.
-        splits: Target trajectory shares of each split.
+        splits: Target trajectory shares when the source does not specify splits.
     """
 
     output_dir: Path
@@ -185,7 +205,9 @@ class DataPreparationConfig(ConfigTable):
     seed: int = 2026
     decode_images: bool = True
     workers: int = Field(default=8, gt=0)
-    source: Annotated[ManifestSource | AgentNetSource, Field(discriminator="format")]
+    source: Annotated[
+        ManifestSource | AgentNetSource | CuwmExportSource, Field(discriminator="format")
+    ]
     splits: SplitFractions = SplitFractions()
 
 

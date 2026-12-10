@@ -149,8 +149,12 @@ map to the agent's relative grid as `round(f * 999)`. `click` (with `clicks` and
 `press` with one key, `hotkey`, `scroll`, `computer.wait`, and `computer.terminate` are
 translated. Code is parsed with `ast` and never executed. Calls without an exact agent
 equivalent, such as `computer.tripleClick`, repeated or sequential presses, pixel
-coordinates, or several calls in one step, become null and are rejected as
+coordinates, or other compound sequences, become null and are rejected as
 `missing_action`; the report lists them under `source.unconvertible_actions` by function.
+Consecutive cursor moves followed by a wheel scroll use one CUWM `scroll` call.
+`coordinate` is the final pointer position before scrolling. When there are earlier
+positions, `pointer_path` preserves them in order. The agent executes the moves and
+scroll in one environment step.
 `action_format = "agentnet_code"` keeps the original code. A label table that maps an
 `action` column overrides the converted action.
 
@@ -162,6 +166,15 @@ report counts labels whose key matches no transition and duplicate label keys.
 
 `format = "manifest"` reads records that already describe whole transitions, with
 `columns` mapping canonical names to source names.
+
+`format = "cuwm_export"` reads the annotated export's `text/` and `image/` JSONL
+splits. It keeps the original textual response, checks the corresponding visual
+prompt against the shared preservation template, and verifies the screenshot
+filenames against the pinned AgentNet trajectory. It preserves the export's
+trajectory splits and rejects unsupported actions through canonical validation.
+Use `config/training/cuwm_export_text.toml` for original current screenshots and
+`config/training/cuwm_export_edit.toml` for same-size visual pairs. These configurations
+document the metadata and image locations and record the AgentNet and label provenance.
 
 ### Integrating a new labeling format
 
@@ -210,6 +223,22 @@ Splits assign whole trajectories by the SHA-256 of `seed:trajectory_id` (seed 20
 consecutive near-identical screenshots never cross partitions, and assignments stay
 fixed when trajectories are added or labels are replaced. Shares follow the configured
 fractions approximately. An existing manifest is kept unless `--overwrite` is passed.
+
+For the annotated CUWM export, place the `text/` and `image/` JSONL splits under
+`data/raw/cuwm_updated/` and the `text_images/` and `edit_images/` folders under
+`data/raw/cuwm/`. Download the AgentNet revision specified by the preparation configs,
+then run:
+
+```bash
+uv run python scripts/download_agentnet.py --subsets ubuntu \
+  --revision d76ee50a63fad81cfdbe576416757d7c2091ed50
+uv run python scripts/prepare_transitions.py --config config/training/cuwm_export_text.toml
+uv run python scripts/prepare_transitions.py --config config/training/cuwm_export_edit.toml
+```
+
+The export supplies the split assignments for these manifests. Set `[data].image_root`
+to `data/raw/cuwm` and `[data].dataset_dir` to the matching preparation output when
+configuring a trainer.
 
 ## Textual model: Qwen3-VL LoRA SFT
 
