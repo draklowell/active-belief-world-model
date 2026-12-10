@@ -158,14 +158,18 @@ tasks in a second shell:
 uv run python scripts/benchmark.py \
   --agent-path agents.qwen3vl.Qwen3VLAgent \
   --agent-config config/agent-qwen3vl.toml \
-  --tasks evaluation_examples/test_all.json \
+  --tasks evaluation_examples/small.json \
   --experiment-name qwen3vl --experiment-tags agent=qwen3vl
 uv run python scripts/benchmark.py \
   --agent-path agents.qwen3vl_cuwm.Qwen3VLCUWMAgent \
   --agent-config config/agent-qwen3vl-cuwm.toml \
-  --tasks evaluation_examples/test_all.json \
+  --tasks evaluation_examples/small.json \
   --experiment-name qwen3vl-cuwm --experiment-tags agent=qwen3vl-cuwm
 ```
+
+`small.json` holds 36 tasks across all ten domains. It and `test_nogdrive.json` (361 tasks,
+for a full run) leave out the Google Drive and Google account tasks of `test_all.json`, which
+need credentials that the repository does not provide.
 
 Each CUWM step requests `num_options` image edits, so the CUWM run takes several times
 longer. On Modal, raise `max_containers` in `config/inference-server.toml` together with
