@@ -2,13 +2,12 @@ import base64
 import json
 import logging
 from io import BytesIO
-from ssl import SSLError
 
-import backoff
 from decouple import config
-from openai import APIConnectionError, BadRequestError, InternalServerError, OpenAI, RateLimitError
+from openai import OpenAI
 from PIL import Image, ImageOps
 
+from endpoint_retry import retry_unavailable_endpoint
 from experiment_log import SpanType, span
 
 logger = logging.getLogger(__name__)
@@ -81,12 +80,7 @@ class StableDiffusionImageModel:
             prompt += f"<sd_cpp_extra_args>{json.dumps(extra_params)}</sd_cpp_extra_args>"
         return prompt, {}
 
-    @backoff.on_exception(
-        backoff.constant,
-        (SSLError, RateLimitError, BadRequestError, InternalServerError, APIConnectionError),
-        interval=30,
-        max_tries=5,
-    )
+    @retry_unavailable_endpoint
     def generate(self, screenshot: bytes, prompt: str) -> bytes:
         """Render a transition and return PNG bytes, removing only alignment padding.
 

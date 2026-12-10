@@ -15,31 +15,45 @@ TYPE_FUNCTIONS = ("pyautogui.write", "pyautogui.typewrite")
 TERMINATION_STATUSES = ("success", "failure")
 
 
-def parse_call(code: str) -> tuple[str, list, dict] | None:
-    """Parse a single function call with literal arguments without executing it.
+def parse_calls(code: str) -> list[tuple[str, list, dict]]:
+    """Parse consecutive function calls with literal arguments without executing them.
 
     Args:
-        code: Source text of one call, such as `pyautogui.click(x=0.5, y=0.2)`.
+        code: Source text with one or more standalone calls.
 
     Returns:
-        Dotted function name, positional argument values, and keyword argument values, or
-        None when the text is not exactly one call with literal arguments.
+        Ordered dotted function names and their positional and keyword arguments.
+        An empty list indicates that the source is empty or includes unsupported syntax.
     """
     try:
         tree = ast.parse(code.strip())
-    except SyntaxError:
-        return None
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Expr):
-        return None
-    call = tree.body[0].value
-    if not isinstance(call, ast.Call) or any(keyword.arg is None for keyword in call.keywords):
-        return None
-    try:
-        positional = [ast.literal_eval(argument) for argument in call.args]
-        keywords = {str(keyword.arg): ast.literal_eval(keyword.value) for keyword in call.keywords}
+        calls = []
+        for statement in tree.body:
+            if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
+                return []
+            call = statement.value
+            keyword_names = {keyword.arg for keyword in call.keywords}
+            if None in keyword_names or len(keyword_names) != len(call.keywords):
+                return []
+            positional = [ast.literal_eval(argument) for argument in call.args]
+            keywords = {keyword.arg: ast.literal_eval(keyword.value) for keyword in call.keywords}
+            calls.append((ast.unparse(call.func), positional, keywords))
     except ValueError, TypeError, SyntaxError:
-        return None
-    return ast.unparse(call.func), positional, keywords
+        return []
+    return calls
+
+
+def parse_call(code: str) -> tuple[str, list, dict] | None:
+    """Parse exactly one literal call.
+
+    Args:
+        code: Source text of one standalone call.
+
+    Returns:
+        Dotted function name and arguments, or None when the source is not a single literal call.
+    """
+    calls = parse_calls(code)
+    return calls[0] if len(calls) == 1 else None
 
 
 def relative_coordinate(x: object, y: object) -> list[int] | None:
@@ -169,6 +183,42 @@ def build_tool_call(name: str, positional: list, keywords: dict) -> dict | None:
     return None
 
 
+def build_scroll_sequence(calls: list[tuple[str, list, dict]]) -> dict | None:
+    """Combine ordered cursor moves and a wheel scroll in one tool call.
+
+    Args:
+        calls: Parsed calls in source order, with at least one move and a final scroll.
+
+    Returns:
+        Scroll tool call or None when any part requires extra behavior.
+    """
+    name, positional, keywords = calls[-1]
+    if name != "pyautogui.scroll" or len(positional) + len(keywords) != 1:
+        return None
+    scroll = build_tool_call(name, positional, keywords)
+    if scroll is None:
+        return None
+
+    coordinates = []
+    for name, positional, keywords in calls[:-1]:
+        coordinate_names = ("x", "y")
+        if (
+            name != "pyautogui.moveTo"
+            or len(positional) + len(keywords) != len(coordinate_names)
+            or set(keywords) != set(coordinate_names[len(positional) :])
+        ):
+            return None
+        move = build_tool_call(name, positional, keywords)
+        if move is None:
+            return None
+        coordinates.append(move["arguments"]["coordinate"])
+
+    arguments = {"coordinate": coordinates[-1]} | scroll["arguments"]
+    if len(coordinates) > 1:
+        arguments["pointer_path"] = coordinates[:-1]
+    return {"name": "scroll", "arguments": arguments}
+
+
 def convert_agentnet_action(code: str) -> str | None:
     """Convert an AgentNet executable action into the tool-call text the CUWM agent sends.
 
@@ -180,12 +230,12 @@ def convert_agentnet_action(code: str) -> str | None:
 
     Returns:
         JSON tool call such as `{"name": "left_click", "arguments": {"coordinate": [410, 220]}}`,
-        or None when the code is not one call with a faithful agent equivalent.
+        or None when the source has no supported equivalent, including unsupported sequences.
     """
-    parsed = parse_call(code)
-    if parsed is None:
+    calls = parse_calls(code)
+    if not calls:
         return None
-    tool_call = build_tool_call(*parsed)
+    tool_call = build_tool_call(*calls[0]) if len(calls) == 1 else build_scroll_sequence(calls)
     return json.dumps(tool_call) if tool_call is not None else None
 
 

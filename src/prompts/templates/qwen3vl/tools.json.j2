@@ -32,9 +32,25 @@
           "type": "string"
         },
         "coordinate": {
+{% if allow_scroll_path %}
+          "description": "The x,y coordinates for mouse actions. For scroll, optionally move the pointer here before scrolling.",
+{% else %}
           "description": "The x,y coordinates for mouse actions.",
+{% endif %}
           "type": "array"
         },
+{% if allow_scroll_path %}
+        "pointer_path": {
+          "description": "Optional for scroll with a coordinate. Ordered x,y waypoints to visit before moving to coordinate and scrolling.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {"type": "number"},
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+{% endif %}
         "pixels": {
           "description": "The amount of scrolling.",
           "type": "number"

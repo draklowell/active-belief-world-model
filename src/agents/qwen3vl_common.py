@@ -2,14 +2,13 @@ import base64
 import json
 import math
 from io import BytesIO
-from ssl import SSLError
 from typing import cast
 
-import backoff
 import openai
 from openai.types.chat import ChatCompletionMessageParam
 from PIL import Image
 
+from endpoint_retry import retry_unavailable_endpoint
 from experiment_log import SpanType, span
 from prompts import render
 
@@ -151,7 +150,11 @@ def build_image_content(image_b64: str) -> dict:
 
 
 def build_computer_use_tool(
-    coordinate_type: str, processed_width: int, processed_height: int
+    coordinate_type: str,
+    processed_width: int,
+    processed_height: int,
+    *,
+    allow_scroll_path: bool = False,
 ) -> dict:
     """Build the Qwen3-VL `computer_use` function signature that defines the action space.
 
@@ -159,6 +162,7 @@ def build_computer_use_tool(
         coordinate_type: Either absolute processed-image pixels or relative 1000x1000 coordinates.
         processed_width: Width of the screenshot shown to the model.
         processed_height: Height of the screenshot shown to the model.
+        allow_scroll_path: Expose ordered cursor waypoints for CUWM scroll actions.
 
     Returns:
         Tool definition with the environment description, action names, and their arguments.
@@ -174,22 +178,12 @@ def build_computer_use_tool(
             "qwen3vl/tools.json.j2",
             description_prompt=description_prompt,
             action_descriptions=render("qwen3vl/action_descriptions.j2"),
+            allow_scroll_path=allow_scroll_path,
         )
     )
 
 
-@backoff.on_exception(
-    backoff.constant,
-    (
-        SSLError,
-        openai.RateLimitError,
-        openai.BadRequestError,
-        openai.InternalServerError,
-        openai.APIConnectionError,
-    ),
-    interval=30,
-    max_tries=5,
-)
+@retry_unavailable_endpoint
 def request_chat_completion(
     client: openai.OpenAI,
     messages: list[dict],
@@ -329,7 +323,18 @@ def convert_tool_call_to_pyautogui(
 
     if action == "scroll":
         pixels = arguments.get("pixels", 0)
-        return [f"pyautogui.scroll({pixels})"]
+        if not isinstance(pixels, int | float) or isinstance(pixels, bool):
+            return []
+        commands = []
+        if coordinate:
+            positions = [*arguments.get("pointer_path", []), coordinate]
+            for x, y in positions:
+                adj_x, adj_y = adjust_coordinates(
+                    x, y, coordinate_type, original_size, processed_size
+                )
+                commands.append(f"pyautogui.moveTo({adj_x}, {adj_y})")
+        commands.append(f"pyautogui.scroll({pixels})")
+        return ["; ".join(commands)]
 
     if action == "wait":
         return ["WAIT"]

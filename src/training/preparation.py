@@ -26,7 +26,8 @@ def prepare_transition_dataset(
     """Build the canonical transition manifest, its validation report, and trajectory splits.
 
     Load transitions through the configured source adapter, validate records and screenshots,
-    assign every valid trajectory to one split, and write `manifest.parquet` with valid
+    assign every valid trajectory to one split or preserve the export splits, and write
+    `manifest.parquet` with valid
     transitions, `invalid_records.parquet` with rejected records and their issues,
     `splits.jsonl`, `validation_report.json`, and `dataset.json` with version metadata and
     fingerprints. An existing manifest is kept unless `should_overwrite` is set.
@@ -42,6 +43,12 @@ def prepare_transition_dataset(
     if (output_dir / MANIFEST_FILE).exists() and not should_overwrite:
         raise FileExistsError(f"{output_dir / MANIFEST_FILE} exists; pass --overwrite to replace.")
     transitions, source_statistics = load_source_transitions(config.source)
+    if "split" in transitions.columns:
+        splits = transitions.select("trajectory_id", "split").unique().sort("trajectory_id")
+        if splits["trajectory_id"].is_duplicated().any():
+            raise ValueError("The source export assigns some trajectories to multiple splits.")
+    else:
+        splits = None
     logger.info("Validating %d transitions and their screenshots", transitions.height)
     validated = validate_transitions(
         transitions, config.image_root, config.decode_images, config.workers
@@ -49,8 +56,12 @@ def prepare_transition_dataset(
     report = summarize_validation(validated) | {"source": source_statistics}
     is_valid = pl.col("issues").list.len() == 0
     valid = validated.filter(is_valid).drop("issues")
-    splits = assign_trajectory_splits(valid["trajectory_id"].to_list(), config.splits, config.seed)
-    manifest = valid.join(splits, on="trajectory_id", how="left").sort("sample_id")
+    if splits is None:
+        splits = assign_trajectory_splits(
+            valid["trajectory_id"].to_list(), config.splits, config.seed
+        )
+        valid = valid.join(splits, on="trajectory_id", how="left")
+    manifest = valid.sort("sample_id")
     split_counts = {
         split: {"trajectories": trajectory_count, "transitions": transition_count}
         for split, trajectory_count, transition_count in manifest.group_by("split")

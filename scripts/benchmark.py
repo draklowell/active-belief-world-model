@@ -36,10 +36,16 @@ class SettingsDict(TypedDict):
 
 
 class TaskResultDict(TypedDict):
-    domain: str
-    task_id: str
     score: float
     steps: int
+
+
+TASK_RECORD_SCHEMA = {
+    "task_id": pl.String,
+    "status": pl.String,
+    "score": pl.Float64,
+    "steps": pl.Int64,
+}
 
 
 def parse_args() -> argparse.Namespace:
@@ -88,6 +94,15 @@ def parse_args() -> argparse.Namespace:
         default=config("BENCHMARK_OUTPUT_DIR", default=".artifacts/experiments", cast=Path),
         help="Directory that receives one folder per experiment.",
     )
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help=(
+            "Experiment folder to continue with the same arguments. Tasks that finished "
+            "without an error are kept; failed and unstarted tasks run again."
+        ),
+    )
 
     args = parser.parse_args()
     if args.num_envs < 1 or args.max_steps < 1 or args.sleep_after_execution < 0:
@@ -128,7 +143,7 @@ def run_task(
         task_log: Log of the task that receives the recording.
 
     Returns:
-        The environment's evaluation score.
+        The environment's evaluation score and the number of steps taken.
     """
     with span("reset", SpanType.TOOL) as reset_span:
         observation = env.reset(task_config=task)
@@ -178,12 +193,7 @@ def run_task(
                 if is_done:
                     break
 
-        return {
-            "domain": task["snapshot"],
-            "task_id": task["id"],
-            "score": env.evaluate(),
-            "steps": step,
-        }
+        return {"score": env.evaluate(), "steps": step}
 
     finally:
         with span("record_video", SpanType.TOOL) as video_span:
@@ -197,8 +207,11 @@ def run_tasks(
     agent_config: dict,
     tasks: list[tuple[str, str, dict]],
     experiment_root: Path,
-) -> list[TaskResultDict]:
+) -> None:
     """Reuse one agent and environment to evaluate a worker's assigned tasks.
+
+    Each task's score and steps, or its error, are written to its `task.json`; a failed task
+    does not stop the remaining tasks.
 
     Args:
         settings: Benchmark settings.
@@ -206,9 +219,6 @@ def run_tasks(
         agent_config: Agent settings loaded from TOML without modification.
         tasks: Domain, task ID, and task configuration triples assigned to this worker.
         experiment_root: Experiment directory that receives the task records.
-
-    Returns:
-        One score per task, including zero for tasks that failed with an exception.
     """
     logging.basicConfig(
         level=logging.INFO,
@@ -242,7 +252,6 @@ def run_tasks(
     )
 
     try:
-        task_results = []
         for domain, task_id, task in tasks:
             logger.info("Running %s/%s", domain, task_id)
 
@@ -256,27 +265,75 @@ def run_tasks(
                     ) as task_span,
                 ):
                     task_result = run_task(agent, env, task, settings, task_log)
-
-                    logger.info(
-                        "Results for %s/%s: score=%.4f steps=%d",
-                        domain,
-                        task_id,
-                        task_result["score"],
-                        task_result["steps"],
-                    )
-                    task_results.append(task_result)
-
+                    task_log.result = dict(task_result)
                     task_span.outputs = task_result
+
+                logger.info(
+                    "Results for %s/%s: score=%.4f steps=%d",
+                    domain,
+                    task_id,
+                    task_result["score"],
+                    task_result["steps"],
+                )
             except Exception:
                 logger.exception("Task %s/%s failed", domain, task_id)
-
-        return task_results
     finally:
         env.close()
 
 
+def write_experiment_summary(
+    experiment: ExperimentLog, manifest_tasks: list[tuple[str, str]]
+) -> None:
+    """Summarize every manifest task from its `task.json`, scoring failed and missing tasks as 0.
+
+    Args:
+        experiment: Experiment whose task records are summarized.
+        manifest_tasks: Domain and task ID pairs of the task manifest, in manifest order.
+    """
+    task_records = pl.DataFrame(experiment.read_task_records(), schema=TASK_RECORD_SCHEMA)
+    task_results = (
+        pl.DataFrame(manifest_tasks, schema=["domain", "task_id"], orient="row")
+        .join(task_records, on="task_id", how="left")
+        .with_columns(pl.col("status").fill_null("MISSING"), pl.col("score").fill_null(0.0))
+    )
+    metrics = task_results.select(
+        average_score=pl.col("score").mean().fill_null(0.0),
+        average_steps=pl.col("steps").mean().fill_null(0.0),
+        minimum_steps=pl.col("steps").min().fill_null(0),
+        num_tasks=pl.len(),
+        num_completed=(pl.col("status") == "OK").sum(),
+        num_failed=(pl.col("status") == "ERROR").sum(),
+        num_missing=(pl.col("status") == "MISSING").sum(),
+    ).row(0, named=True)
+
+    logger.info(
+        "Average score: %.4f over %d tasks (%d completed, %d failed, %d missing)",
+        metrics["average_score"],
+        metrics["num_tasks"],
+        metrics["num_completed"],
+        metrics["num_failed"],
+        metrics["num_missing"],
+    )
+    logger.info(
+        "Steps of completed tasks: average %.2f, minimum %d",
+        metrics["average_steps"],
+        metrics["minimum_steps"],
+    )
+    if metrics["num_failed"] or metrics["num_missing"]:
+        logger.warning(
+            "Failed and missing tasks score 0. Rerun them with --resume %s", experiment.root
+        )
+
+    experiment.write_summary(metrics, task_results.to_dicts())
+
+
 def main() -> None:
-    """Load task definitions and evaluate them across isolated worker processes."""
+    """Load task definitions and evaluate them across isolated worker processes.
+
+    A new run creates a timestamped experiment folder. With `--resume`, the run continues an
+    existing folder, which requires the same agent, settings, tags, and tasks, and evaluates
+    only tasks without a successful record. The summary always covers the whole manifest.
+    """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -310,21 +367,6 @@ def main() -> None:
         logger.info("No tasks selected. Average score: 0.0000")
         return
 
-    experiment_name = f"benchmark_{args.agent_path}"
-    if args.experiment_name:
-        experiment_name = f"{experiment_name}_{args.experiment_name}"
-    created_at = dt.datetime.now(dt.UTC)
-    experiment_name = f"{experiment_name}_{created_at.strftime('%Y%m%d_%H%M%S')}"
-    experiment = ExperimentLog(args.output_dir / experiment_name)
-
-    num_envs = min(args.num_envs, len(tasks))
-    logger.info(
-        "Running %d tasks in %d environments. Results: %s",
-        len(tasks),
-        num_envs,
-        experiment.root,
-    )
-
     settings = cast(
         SettingsDict,
         {
@@ -344,49 +386,69 @@ def main() -> None:
         key, value = tag.split("=", 1)
         tags[key] = value
 
-    experiment.write_metadata(
-        {
-            "name": experiment_name,
-            "created_at": created_at.isoformat(),
-            "tags": tags,
-            "settings": settings,
-            "agent_config": agent_config,
-            "tasks": manifest,
-        }
-    )
+    run_definition = {
+        "tags": tags,
+        "settings": settings,
+        "agent_config": agent_config,
+        "tasks": manifest,
+    }
 
-    with ProcessPoolExecutor(max_workers=num_envs, mp_context=get_context("spawn")) as executor:
-        futures = [
-            executor.submit(
-                run_tasks,
-                settings,
-                agent_class,
-                agent_config,
-                tasks[index::num_envs],
-                experiment.root,
+    if args.resume:
+        experiment = ExperimentLog(args.resume)
+        metadata = json.loads((experiment.root / "experiment.json").read_text(encoding="utf-8"))
+        changed_fields = [key for key, value in run_definition.items() if metadata[key] != value]
+        if changed_fields:
+            raise ValueError(
+                f"Cannot resume {experiment.root}: {', '.join(changed_fields)} differ from "
+                "experiment.json. Pass the arguments of the original run."
             )
-            for index in range(num_envs)
-        ]
-        task_results = [task_result for future in futures for task_result in future.result()]
+        finished_task_ids = {
+            record["task_id"]
+            for record in experiment.read_task_records()
+            if record["status"] == "OK"
+        }
+    else:
+        experiment_name = f"benchmark_{args.agent_path}"
+        if args.experiment_name:
+            experiment_name = f"{experiment_name}_{args.experiment_name}"
+        created_at = dt.datetime.now(dt.UTC)
+        experiment_name = f"{experiment_name}_{created_at.strftime('%Y%m%d_%H%M%S')}"
+        experiment = ExperimentLog(args.output_dir / experiment_name)
+        experiment.write_metadata(
+            {"name": experiment_name, "created_at": created_at.isoformat()} | run_definition
+        )
+        finished_task_ids = set()
 
-    dataframe = pl.DataFrame(task_results)
-    success_rate = dataframe.select(pl.col("score").mean()).item()
-    average_steps = dataframe.select(pl.col("steps").mean()).item()
-    minimum_steps = dataframe.select(pl.col("steps").min()).item()
-
-    logger.info("Success rate: %.4f (%d tasks)", success_rate, len(task_results))
-    logger.info("Average steps: %.2f", average_steps)
-    logger.info("Minimum steps: %d", minimum_steps)
-
-    experiment.write_summary(
-        {
-            "average_score": success_rate,
-            "average_steps": average_steps,
-            "minimum_steps": minimum_steps,
-            "num_tasks": len(task_results),
-        },
-        dataframe.to_dicts(),
+    pending_tasks = [task for task in tasks if task[1] not in finished_task_ids]
+    num_envs = min(args.num_envs, len(pending_tasks))
+    logger.info(
+        "Running %d of %d tasks in %d environments. Results: %s",
+        len(pending_tasks),
+        len(tasks),
+        num_envs,
+        experiment.root,
     )
+
+    if pending_tasks:
+        with ProcessPoolExecutor(max_workers=num_envs, mp_context=get_context("spawn")) as executor:
+            futures = [
+                executor.submit(
+                    run_tasks,
+                    settings,
+                    agent_class,
+                    agent_config,
+                    pending_tasks[index::num_envs],
+                    experiment.root,
+                )
+                for index in range(num_envs)
+            ]
+            for future in futures:
+                try:
+                    future.result()
+                except Exception:
+                    logger.exception("A benchmark worker stopped before finishing its tasks")
+
+    write_experiment_summary(experiment, [(domain, task_id) for domain, task_id, _ in tasks])
 
 
 if __name__ == "__main__":
