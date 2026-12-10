@@ -240,6 +240,13 @@ For `exp:` commits, include the measured result, evaluation setup, and location 
 
 Do not combine unrelated changes into one commit. Do not create commits unless explicitly instructed. Do not add yourself as a coauthor to the commit message.
 
+### Pull Request Labels
+
+1. When opening a pull request, check the repository's current labels and apply the existing labels that match the diff. Use `topic::` labels for the areas changed, such as `topic::data` and `topic::pipeline`. Reuse applicable change-type labels such as `documentation`, `enhancement`, or `fix`.
+2. Apply at most one `priority::` label when the priority is stated by the user or established by a linked issue. Preserve labels already applied by others.
+3. If a recurring category has no suitable label, create one using lowercase `namespace::value`, with hyphens between words. Prefer an existing namespace and give the label a short description.
+4. Verify the labels on the pull request after applying them. Report any labels that could not be applied.
+
 ## Artifacts and Research Notes
 
 01. Use `.artifacts/` as the workspace for temporary research outputs, experiment results, debugging notes, and agent-generated reports.
