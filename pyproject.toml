@@ -47,6 +47,7 @@ dev = [
     "mdformat==1.0.0",
     "mdformat-gfm==1.0.0",
     "mdformat-frontmatter==2.1.2",
+    "modal==1.6.4",
 ]
 training = [
     "accelerate==1.16.0",
@@ -115,7 +116,14 @@ python-version = "3.14"
 extra-paths = [".agents/skills/experimental-design/scripts"]
 
 [tool.ty.src]
-include = ["src", "scripts", "tests", "app", ".agents/skills/experimental-design"]
+include = [
+    "src",
+    "scripts",
+    "tests",
+    "app",
+    "docker/inference-server",
+    ".agents/skills/experimental-design",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", ".agents/skills/experimental-design/tests"]

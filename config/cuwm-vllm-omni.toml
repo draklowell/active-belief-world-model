@@ -1,0 +1,17 @@
+[text_model]
+backend = "openai_compatible_text"
+model = "qwen3-vl"
+max_tokens = 512
+temperature = 0.0
+api_key_env = "OPENAI_API_KEY"
+timeout = 120.0
+
+[image_model]
+backend = "vllm_omni_image"
+model = "flux2-klein"
+num_inference_steps = 4
+guidance_scale = 1.0
+seed = 2026
+padding_multiple = 16
+api_key_env = "IMAGE_API_KEY"
+timeout = 300.0

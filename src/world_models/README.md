@@ -134,6 +134,7 @@ contains a `backend` identifier and that client's constructor options.
 | ------------- | ------------------------ | --------------------------- |
 | `text_model`  | `openai_compatible_text` | `OpenAITextModel`           |
 | `image_model` | `stable_diffusion_image` | `StableDiffusionImageModel` |
+| `image_model` | `vllm_omni_image`        | `VLLMOmniImageModel`        |
 
 The optional root key `prompt_set` selects the prompt template directory, for
 example `prompt_set = "cuwm-qwen3vl"` placed before the tables. Omit it to use the
@@ -233,6 +234,37 @@ unexpected sizes, and exhausted API failures propagate; no image download or
 response fallback is attempted. A server that forces different output dimensions
 does not satisfy this contract. Configure resizing or alignment to match its
 requirements.
+
+### vLLM-Omni backend
+
+`vllm_omni_image` targets the vLLM-Omni Image Edits endpoint served by
+`vllm serve <model> --omni`, for example by the
+[inference server launcher](../inference_server/README.md) on any of its GPU backends.
+`config/cuwm-vllm-omni.toml` configures it with the Qwen3-VL text model and
+FLUX.2-klein-4B, served as `flux2-klein`, with the 4 steps and guidance 1.0 of its
+model card:
+
+```toml
+[image_model]
+backend = "vllm_omni_image"
+model = "flux2-klein"
+num_inference_steps = 4
+guidance_scale = 1.0
+seed = 2026
+padding_multiple = 16
+```
+
+`VLLMOmniImageModel` shares resizing, padding, response validation, and retries
+with `StableDiffusionImageModel`. It accepts `max_size`, `padding_multiple`,
+`timeout`, `base_url`, and `api_key_env` with the same meaning, and replaces
+`steps` and `cfg` with the server's field names `num_inference_steps` and
+`guidance_scale`. The prompt is sent unchanged. Configured `num_inference_steps`,
+`guidance_scale`, and `seed` values are sent as additional multipart form fields,
+explicit zeros included; omitted controls keep the model defaults. vLLM-Omni may
+silently ignore fields that a pipeline does not support. The `model` value must
+match the server's served model name.
+
+### Deployment
 
 Deploy stable-diffusion.cpp with the desired image-editing model and support for
 the documented inline controls before visual inference. The existing Qwen server

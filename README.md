@@ -11,7 +11,7 @@ Research project on active belief world models for computer-use agents, evaluate
 
 ```
 .
-├── src/                  # agentnet.py and agents/ (agent implementations)
+├── src/                  # agentnet.py, agents/, world_models/, and inference_server/ (GPU launcher)
 ├── scripts/              # benchmark, inference server, and AgentNet download scripts
 ├── app/                  # streamlit_app.py, placeholder for the results viewer
 ├── notebooks/            # research notebooks (see notebooks/README.md)
@@ -21,7 +21,8 @@ Research project on active belief world models for computer-use agents, evaluate
 ├── results/              # experiment results
 ├── evaluation_examples/  # OSWorld task definitions
 ├── docs/                 # proposal, poster, slides, and supporting docs
-└── .github/workflows/    # lint.yml
+├── docker/               # inference server container (see docker/inference-server/README.md)
+└── .github/workflows/    # lint.yml and docker-inference-server.yml
 ```
 
 ## Quick start
@@ -138,6 +139,37 @@ uv run jupyter lab notebooks/
 
 > [!note] Why this matters: CI enforces it instead of "we agreed to"
 > "The team agreed to run black before committing" survives about one deadline-week skip before someone's code silently stops matching. A red `lint` check in CI is unambiguous, and — importantly — **a red CI check blocks merging**: reviewing a PR you can't tell has passed its own tests is a bad use of a reviewer's time, so don't merge over red CI, fix it first.
+
+## Running the comparison benchmark
+
+The plain Qwen3-VL agent and the training-free CUWM agent run against the same inference
+server. Set `INFERENCE_SERVER_API_KEY` in `.env`, then launch the VLM and the image editing
+model on any GPU backend (see [the inference server README](src/inference_server/README.md)):
+
+```bash
+uv run python scripts/host_inference_server.py --backend modal   # or kaggle, colab, vastai
+```
+
+Copy the logged `OPENAI_BASE_URL` and `IMAGE_BASE_URL` into `.env`, with
+`OPENAI_API_KEY` and `IMAGE_API_KEY` set to the server key, and run both agents on the same
+tasks in a second shell:
+
+```bash
+uv run python scripts/benchmark.py \
+  --agent-path agents.qwen3vl.Qwen3VLAgent \
+  --agent-config config/agent-qwen3vl.toml \
+  --tasks evaluation_examples/test_all.json \
+  --experiment-name qwen3vl --experiment-tags agent=qwen3vl
+uv run python scripts/benchmark.py \
+  --agent-path agents.qwen3vl_cuwm.Qwen3VLCUWMAgent \
+  --agent-config config/agent-qwen3vl-cuwm.toml \
+  --tasks evaluation_examples/test_all.json \
+  --experiment-name qwen3vl-cuwm --experiment-tags agent=qwen3vl-cuwm
+```
+
+Each CUWM step requests `num_options` image edits, so the CUWM run takes several times
+longer. On Modal, raise `max_containers` in `config/inference-server.toml` together with
+`--num-envs` to run tasks in parallel.
 
 ## Benchmark results
 

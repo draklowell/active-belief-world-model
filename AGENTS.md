@@ -237,7 +237,7 @@ Commit subjects should describe the change. Commit bodies should explain **why t
 
 For `exp:` commits, include the measured result, evaluation setup, and location of detailed experiment records. Never invent metrics.
 
-Do not combine unrelated changes into one commit. Do not create commits unless explicitly instructed.
+Do not combine unrelated changes into one commit. Do not create commits unless explicitly instructed. Do not add yourself as a coauthor to the commit message.
 
 ## Artifacts and Research Notes
 
