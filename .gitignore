@@ -232,3 +232,7 @@ data/processed/*
 
 # macOS
 .DS_Store
+
+# Agent skills: host references are machine specific, only the template is tracked
+.agents/skills/benchmark/references/*
+!.agents/skills/benchmark/references/host-template.md
