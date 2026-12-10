@@ -48,6 +48,23 @@ from training.sources import convert_agentnet_actions, load_source_transitions
         ),
         ("pyautogui.scroll(-5)", {"name": "scroll", "arguments": {"pixels": -5}}),
         (
+            "pyautogui.moveTo(x=0.38, y=0.451)\npyautogui.scroll(-6)",
+            {"name": "scroll", "arguments": {"coordinate": [380, 451], "pixels": -6}},
+        ),
+        (
+            "pyautogui.moveTo(x=0.302, y=0.262)\n"
+            "pyautogui.moveTo(x=0.201, y=0.175)\n"
+            "pyautogui.scroll(-8)",
+            {
+                "name": "scroll",
+                "arguments": {
+                    "coordinate": [201, 175],
+                    "pixels": -8,
+                    "pointer_path": [[302, 262]],
+                },
+            },
+        ),
+        (
             "pyautogui.scroll(3, x=0.5, y=0.5)",
             {"name": "scroll", "arguments": {"pixels": 3, "coordinate": [500, 500]}},
         ),
@@ -75,6 +92,10 @@ def test_convert_agentnet_action_matches_agent_tool_calls(code: str, tool_call: 
         "pyautogui.click(x=12, y=30)",
         "pyautogui.write(message='')",
         "pyautogui.click(x=0.1, y=0.2)\npyautogui.write('a')",
+        "pyautogui.moveTo(0.1, 0.2, duration=0.5)\npyautogui.scroll(3)",
+        "pyautogui.moveTo(0.1, 0.2)\npyautogui.scroll(3, x=0.3, y=0.4)",
+        "pyautogui.moveTo(0.1, x=0.2, y=0.3)\npyautogui.scroll(3)",
+        "pyautogui.moveTo(x=0.2, x=0.3, y=0.5)\npyautogui.scroll(3)",
         "pyautogui.click(x=position, y=0.2)",
         "__import__('os').system('true')",
         "not python (",

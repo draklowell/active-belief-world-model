@@ -53,16 +53,21 @@ def build_option_schema(computer_use_tool: dict, coordinate_space: tuple[int, in
         JSON schema (draft 2020-12) of an option with `thoughts`, `action`, and `tool_call`.
     """
     parameters = computer_use_tool["function"]["parameters"]["properties"]
+    coordinate_constraints = {
+        "prefixItems": [
+            {"type": "number", "minimum": 0, "exclusiveMaximum": bound}
+            for bound in coordinate_space
+        ],
+        "minItems": 2,
+        "items": False,
+    }
     argument_constraints = {
         "keys": {"minItems": 1, "items": {"type": "string", "pattern": r"\S"}},
         "text": {"minLength": 1},
-        "coordinate": {
-            "prefixItems": [
-                {"type": "number", "minimum": 0, "exclusiveMaximum": bound}
-                for bound in coordinate_space
-            ],
-            "minItems": 2,
-            "items": False,
+        "coordinate": coordinate_constraints,
+        "pointer_path": {
+            "items": {"type": "array"} | coordinate_constraints,
+            "minItems": 1,
         },
         "time": {"minimum": 0},
     }
@@ -71,13 +76,22 @@ def build_option_schema(computer_use_tool: dict, coordinate_space: tuple[int, in
         "properties": {name: schema for name, schema in parameters.items() if name != "action"},
         "additionalProperties": False,
     }
-    action_requirements = [
+    action_requirements: list[dict] = [
         {
             "if": {"properties": {"name": {"const": action}}},
             "then": {"properties": {"arguments": {"required": required}}},
         }
         for action, required in REQUIRED_ARGUMENTS.items()
     ]
+    action_requirements.append(
+        {
+            "if": {"properties": {"name": {"const": "scroll"}}},
+            "then": {
+                "properties": {"arguments": {"dependentRequired": {"pointer_path": ["coordinate"]}}}
+            },
+            "else": {"properties": {"arguments": {"properties": {"pointer_path": False}}}},
+        }
+    )
     return {
         "type": "object",
         "required": ["action", "tool_call"],
@@ -332,7 +346,9 @@ class Qwen3VLCUWMAgent(Agent):
         processed_image, original_size, processed_size = prepare_screenshot(
             observation["screenshot"]
         )
-        computer_use_tool = build_computer_use_tool(self.coordinate_type, *processed_size)
+        computer_use_tool = build_computer_use_tool(
+            self.coordinate_type, *processed_size, allow_scroll_path=True
+        )
         generation_response = request_chat_completion(
             self._client,
             self._build_generation_messages(instruction, processed_image, computer_use_tool),
