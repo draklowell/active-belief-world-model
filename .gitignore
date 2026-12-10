@@ -236,3 +236,6 @@ data/processed/*
 # Agent skills: host references are machine specific, only the template is tracked
 .agents/skills/benchmark/references/*
 !.agents/skills/benchmark/references/host-template.md
+
+# Claude Code local worktrees
+.claude/worktrees/
