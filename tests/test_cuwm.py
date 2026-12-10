@@ -1,5 +1,6 @@
 import base64
 import binascii
+import datetime as dt
 import json
 import sys
 import time
@@ -15,6 +16,7 @@ import pytest
 from jinja2 import UndefinedError
 from PIL import Image, UnidentifiedImageError
 
+from endpoint_retry import ENDPOINT_RETRY_WINDOW_SECONDS
 from prompts import render
 from scripts import run_cuwm
 from world_models import CUWM, CUWMPrediction
@@ -96,9 +98,21 @@ def screenshot() -> bytes:
 
 @pytest.fixture
 def retry_pauses(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """Record retry delays without sleeping during simulated API failures."""
+    """Record retry delays without sleeping, advancing the clock that bounds retries."""
     pauses: list[float] = []
+    start = dt.datetime(2026, 1, 1)
+
+    class RetryClock(dt.datetime):
+        """Clock that advances only by the recorded retry delays."""
+
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> "RetryClock":
+            """Return the start time plus all recorded delays."""
+            moment = start + dt.timedelta(seconds=sum(pauses))
+            return cls.fromtimestamp(moment.timestamp(), tz)
+
     monkeypatch.setattr(time, "sleep", pauses.append)
+    monkeypatch.setattr("backoff._sync.datetime.datetime", RetryClock)
     return pauses
 
 
@@ -258,15 +272,10 @@ def test_image_model_rejects_an_api_response_without_inline_image_data(
         model.generate(screenshot, "Edit the screenshot")
 
 
-@pytest.mark.parametrize("status_code, expected_requests", [(503, 15), (400, 5)])
-def test_image_model_stops_retrying_after_the_bounded_attempt_budget(
-    monkeypatch: pytest.MonkeyPatch,
-    screenshot: bytes,
-    retry_pauses: list[float],
-    status_code: int,
-    expected_requests: int,
+def test_image_model_stops_retrying_after_the_retry_window(
+    monkeypatch: pytest.MonkeyPatch, screenshot: bytes, retry_pauses: list[float]
 ) -> None:
-    """Propagate persistent API errors after exhausting SDK and application retries."""
+    """Propagate a persistent 503 once retries have waited out the endpoint retry window."""
     request_count = 0
 
     def send_response(
@@ -274,19 +283,41 @@ def test_image_model_stops_retrying_after_the_bounded_attempt_budget(
     ) -> httpx2.Response:
         nonlocal request_count
         request_count += 1
-        return httpx2.Response(
-            status_code, request=request, json={"error": {"message": "Request failed"}}
-        )
+        return httpx2.Response(503, request=request, json={"error": {"message": "Unavailable"}})
 
     monkeypatch.setenv("CUWM_TEST_API_KEY", "test-key")
     monkeypatch.setattr(httpx2.Client, "send", send_response)
     model = StableDiffusionImageModel(
         model="image-model", base_url="https://image.test/v1", api_key_env="CUWM_TEST_API_KEY"
     )
-    with pytest.raises(openai.APIStatusError):
+    with pytest.raises(openai.InternalServerError):
         model.generate(screenshot, "Edit the screenshot")
-    assert request_count == expected_requests
-    assert len(retry_pauses) == expected_requests - 1
+    assert sum(retry_pauses) == pytest.approx(ENDPOINT_RETRY_WINDOW_SECONDS, abs=60)
+    assert request_count == len(retry_pauses) + 1
+
+
+def test_image_model_does_not_retry_rejected_requests(
+    monkeypatch: pytest.MonkeyPatch, screenshot: bytes, retry_pauses: list[float]
+) -> None:
+    """Propagate a 400 response after one request, because resending it cannot succeed."""
+    request_count = 0
+
+    def send_response(
+        client: httpx2.Client, request: httpx2.Request, **options: object
+    ) -> httpx2.Response:
+        nonlocal request_count
+        request_count += 1
+        return httpx2.Response(400, request=request, json={"error": {"message": "Rejected"}})
+
+    monkeypatch.setenv("CUWM_TEST_API_KEY", "test-key")
+    monkeypatch.setattr(httpx2.Client, "send", send_response)
+    model = StableDiffusionImageModel(
+        model="image-model", base_url="https://image.test/v1", api_key_env="CUWM_TEST_API_KEY"
+    )
+    with pytest.raises(openai.BadRequestError):
+        model.generate(screenshot, "Edit the screenshot")
+    assert request_count == 1
+    assert retry_pauses == []
 
 
 @pytest.mark.parametrize(

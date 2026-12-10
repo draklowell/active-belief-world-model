@@ -2,14 +2,13 @@ import base64
 import json
 import math
 from io import BytesIO
-from ssl import SSLError
 from typing import cast
 
-import backoff
 import openai
 from openai.types.chat import ChatCompletionMessageParam
 from PIL import Image
 
+from endpoint_retry import retry_unavailable_endpoint
 from experiment_log import SpanType, span
 from prompts import render
 
@@ -178,18 +177,7 @@ def build_computer_use_tool(
     )
 
 
-@backoff.on_exception(
-    backoff.constant,
-    (
-        SSLError,
-        openai.RateLimitError,
-        openai.BadRequestError,
-        openai.InternalServerError,
-        openai.APIConnectionError,
-    ),
-    interval=30,
-    max_tries=5,
-)
+@retry_unavailable_endpoint
 def request_chat_completion(
     client: openai.OpenAI,
     messages: list[dict],
