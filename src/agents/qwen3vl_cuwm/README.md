@@ -243,7 +243,7 @@ Run the benchmark from the repository root:
 uv run python scripts/benchmark.py \
   --agent-path agents.qwen3vl_cuwm.Qwen3VLCUWMAgent \
   --agent-config config/agent-qwen3vl-cuwm.toml \
-  --tasks evaluation_examples/test_small.json
+  --tasks evaluation_examples/small.json
 ```
 
 ## Differences from the CUWM paper

@@ -1,14 +1,13 @@
 import base64
 import logging
 from io import BytesIO
-from ssl import SSLError
 
-import backoff
 from decouple import config
-from openai import APIConnectionError, BadRequestError, InternalServerError, OpenAI, RateLimitError
+from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
 from PIL import Image
 
+from endpoint_retry import retry_unavailable_endpoint
 from experiment_log import SpanType, span
 
 logger = logging.getLogger(__name__)
@@ -44,12 +43,7 @@ class OpenAITextModel:
             timeout=timeout,
         )
 
-    @backoff.on_exception(
-        backoff.constant,
-        (SSLError, RateLimitError, BadRequestError, InternalServerError, APIConnectionError),
-        interval=30,
-        max_tries=5,
-    )
+    @retry_unavailable_endpoint
     def generate(self, screenshot: bytes, prompt: str, *, system_prompt: str) -> str:
         """Request text using the supplied prompts and full-resolution screenshot.
 

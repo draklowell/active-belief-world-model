@@ -158,18 +158,36 @@ tasks in a second shell:
 uv run python scripts/benchmark.py \
   --agent-path agents.qwen3vl.Qwen3VLAgent \
   --agent-config config/agent-qwen3vl.toml \
-  --tasks evaluation_examples/test_all.json \
+  --tasks evaluation_examples/small.json \
   --experiment-name qwen3vl --experiment-tags agent=qwen3vl
 uv run python scripts/benchmark.py \
   --agent-path agents.qwen3vl_cuwm.Qwen3VLCUWMAgent \
   --agent-config config/agent-qwen3vl-cuwm.toml \
-  --tasks evaluation_examples/test_all.json \
+  --tasks evaluation_examples/small.json \
   --experiment-name qwen3vl-cuwm --experiment-tags agent=qwen3vl-cuwm
 ```
+
+`small.json` holds 36 tasks across all ten domains. It and `test_nogdrive.json` (361 tasks,
+for a full run) leave out the Google Drive and Google account tasks of `test_all.json`, which
+need credentials that the repository does not provide.
 
 Each CUWM step requests `num_options` image edits, so the CUWM run takes several times
 longer. On Modal, raise `max_containers` in `config/inference-server.toml` together with
 `--num-envs` to run tasks in parallel.
+
+A task that raises an error, for example when an endpoint stays unavailable, is recorded as
+failed and the worker continues with its next task. Model requests retry connection errors,
+rate limits, and `5xx` responses such as Modal's `503` during a cold start for up to 20
+minutes; rejected requests (`4xx`) fail at once. To rerun the failed and unstarted tasks of an
+interrupted or partly failed run, repeat its command with `--resume`:
+
+```bash
+uv run python scripts/benchmark.py <same arguments> \
+  --resume .artifacts/experiments/<experiment folder>
+```
+
+Resuming keeps tasks that finished without an error and requires the original agent, agent
+configuration, settings, tags, and task manifest, so one experiment never mixes runs.
 
 ## Benchmark results
 
@@ -182,10 +200,15 @@ which defaults to `BENCHMARK_OUTPUT_DIR` or `.artifacts/experiments`:
 ├── summary.json           # aggregate metrics and per-task results
 ├── images/{sha256}.png    # every distinct image, stored once
 └── tasks/{task_id}/
-    ├── task.json          # domain, status, timestamps, and error traceback
+    ├── task.json          # domain, status, timestamps, score and steps, or error traceback
     ├── spans.jsonl        # one finished span per line
     └── recording.mp4      # screen recording of the task
 ```
+
+`summary.json` covers every task of the manifest. `average_score` is the mean over all of
+them, with failed (`ERROR`) and never-run (`MISSING`) tasks scored 0, so a partial run is
+never reported as a higher success rate. `average_steps` and `minimum_steps` cover completed
+tasks, and `num_completed`, `num_failed`, and `num_missing` count the task statuses.
 
 Each line of `spans.jsonl` holds `span_id`, `parent_id`, `name`, `span_type`, `status`,
 `start_time`, `end_time`, an optional `error`, `inputs`, and `outputs`. The spans of one task

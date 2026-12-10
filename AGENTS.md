@@ -199,6 +199,7 @@ Report failures rather than weakening checks to make them pass.
 4. Keep training, validation, and testing boundaries clear. Prevent data leakage.
 5. Record experiment configurations, seeds, metrics, and relevant artifacts. # How to record?
 6. Compare experiments against a consistent baseline. Do not report unmeasured improvements or invent results. # How to compare?
+7. Run OSWorld benchmarks on `evaluation_examples/small.json` (36 tasks across all ten domains) unless the user asks for another task set. It is `test_small.json` without the Google Drive and Google account tasks, which need credentials the project does not provide. For a full run, use `evaluation_examples/test_nogdrive.json` (361 tasks), not `test_all.json`.
 
 ## Notebooks
 

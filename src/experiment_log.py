@@ -80,6 +80,17 @@ class ExperimentLog:
         self.root.mkdir(parents=True, exist_ok=True)
         write_json(self.root / "summary.json", {"metrics": metrics, "task_results": task_results})
 
+    def read_task_records(self) -> list[dict]:
+        """Read the `task.json` record of every task that has finished, successfully or not.
+
+        Returns:
+            Task records with domain, task ID, status, timestamps, and the task result.
+        """
+        return [
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted(self.root.glob("tasks/*/task.json"))
+        ]
+
     def store_image(self, content: bytes) -> str:
         """Store PNG bytes once under their SHA-256 digest, reusing an existing identical file.
 
@@ -129,7 +140,8 @@ class ExperimentLog:
     def start_task(self, domain: str, task_id: str) -> Generator[TaskLog]:
         """Record one task in `tasks/{task_id}/` and make it the target of new spans.
 
-        On exit, `task.json` stores the task status, timestamps, and the traceback of an
+        Starting a task discards the spans of an earlier attempt. On exit, `task.json` stores
+        the task status, timestamps, the assigned `TaskLog.result`, and the traceback of an
         exception, which is propagated.
 
         Args:
@@ -141,6 +153,7 @@ class ExperimentLog:
         """
         task_log = TaskLog(self, self.root / "tasks" / task_id)
         task_log.directory.mkdir(parents=True, exist_ok=True)
+        (task_log.directory / "spans.jsonl").unlink(missing_ok=True)
         record = {
             "domain": domain,
             "task_id": task_id,
@@ -155,7 +168,7 @@ class ExperimentLog:
             raise
         finally:
             CURRENT_TASK.reset(token)
-            record["ended_at"] = format_timestamp()
+            record |= task_log.result | {"ended_at": format_timestamp()}
             write_json(task_log.directory / "task.json", record)
 
 
@@ -166,10 +179,12 @@ class TaskLog:
     Attributes:
         experiment: Experiment that stores the task and its images.
         directory: Task directory containing `task.json`, `spans.jsonl`, and the recording.
+        result: Task outcome, such as score and steps, written to `task.json` on exit.
     """
 
     experiment: ExperimentLog
     directory: Path
+    result: dict = field(default_factory=dict)
 
     def append_span(self, record: dict) -> None:
         """Serialize a finished span and append it as one line of `spans.jsonl`.
