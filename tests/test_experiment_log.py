@@ -126,3 +126,24 @@ def test_write_metadata_and_summary(experiment: ExperimentLog) -> None:
     assert metadata["tags"] == {"agent": "agents.A"}
     assert summary["metrics"] == {"average_score": 0.5}
     assert summary["task_results"][0]["task_id"] == "a"
+
+
+def test_start_task_records_result_and_discards_earlier_attempt(
+    experiment: ExperimentLog,
+) -> None:
+    """Write the task result to task.json and restart the span file on a rerun."""
+    with experiment.start_task("chrome", "task-1"), span("first_attempt", SpanType.CHAIN):
+        pass
+    with experiment.start_task("chrome", "task-1") as task_log:
+        with span("second_attempt", SpanType.CHAIN):
+            pass
+        task_log.result = {"score": 1.0, "steps": 2}
+    assert [record["name"] for record in read_spans(task_log)] == ["second_attempt"]
+    (task_record,) = experiment.read_task_records()
+    assert task_record["status"] == "OK"
+    assert (task_record["score"], task_record["steps"]) == (1.0, 2)
+
+
+def test_read_task_records_of_new_experiment(experiment: ExperimentLog) -> None:
+    """Return no records before any task has run."""
+    assert experiment.read_task_records() == []
