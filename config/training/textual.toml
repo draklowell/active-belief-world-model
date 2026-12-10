@@ -1,0 +1,54 @@
+[model]
+model_id = "Qwen/Qwen3-VL-2B-Instruct"
+revision = "89644892e4d85e24eaac8bacfd4f463576704203"
+prompt_set = "cuwm-qwen3vl"
+attention_implementation = "sdpa"
+max_sequence_length = 4096
+quantization = "none"
+
+[data]
+dataset_dir = "data/processed/cuwm_transitions"
+image_root = "data/raw/agentnet/images"
+
+[data.train_quality]
+excluded_quality = ["incorrect"]
+
+[data.eval_quality]
+excluded_quality = ["incorrect"]
+
+[lora]
+rank = 16
+alpha = 32
+dropout = 0.05
+target_modules = 'model\.language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+[optimization]
+learning_rate = 1.0e-4
+weight_decay = 0.0
+epochs = 2
+micro_batch_size = 1
+gradient_accumulation_steps = 16
+warmup_ratio = 0.03
+scheduler = "cosine"
+max_grad_norm = 1.0
+
+[runtime]
+precision = "bf16"
+gradient_checkpointing = true
+dataloader_workers = 4
+pin_memory = true
+seed = 2026
+
+[evaluation]
+eval_steps = 100
+max_eval_samples = 256
+generation_samples = 32
+max_new_tokens = 512
+generation_batch_size = 4
+
+[output]
+output_dir = ".artifacts/training/textual"
+run_name = "qwen3vl-2b-cuwm-lora-r16"
+logging_steps = 10
+save_steps = 100
+save_total_limit = 3

@@ -6,6 +6,53 @@ IMAGE_ATTACHMENT_MARKER = "[Current UI screenshot attached as image content]"
 PAPER_PROMPT_SET = "cuwm"
 
 
+def render_transition_prompt(
+    prompt_set: str,
+    action: str,
+    *,
+    gui_description: str,
+    app_name: str | None = None,
+) -> str:
+    """Render the textual transition prompt that CUWM submits with the current screenshot.
+
+    The paper prompt set requires `app_name`, and omitting it raises a Jinja2 undefined
+    variable error. The `cuwm-qwen3vl` set identifies the application from the screenshot.
+
+    Args:
+        prompt_set: Template directory under `prompts/templates`, such as `cuwm`.
+        action: Complete structured candidate GUI action represented as text.
+        gui_description: Description of the action and its arguments.
+        app_name: Application corresponding to the current screenshot, if the prompt uses it.
+
+    Returns:
+        User prompt containing the image attachment marker and the action context.
+    """
+    context = {"action": action, "gui_description": gui_description}
+    if app_name is not None:
+        context["app_name"] = app_name
+    for name, value in context.items():
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"CUWM requires a nonempty {name}.")
+    return render(
+        f"{prompt_set}/textual_state_transition.j2",
+        image=IMAGE_ATTACHMENT_MARKER,
+        **context,
+    )
+
+
+def render_image_edit_prompt(prompt_set: str, text_description: str) -> str:
+    """Render the image-editing instruction that realizes a textual transition.
+
+    Args:
+        prompt_set: Template directory under `prompts/templates`, such as `cuwm`.
+        text_description: UI changes to render.
+
+    Returns:
+        Image-editing instruction with the preservation requirements of the prompt set.
+    """
+    return render(f"{prompt_set}/image_preservation.j2", text_description=text_description)
+
+
 class CUWM:
     """Stateless two-stage world model for hypothetical GUI action consequences.
 
@@ -48,16 +95,8 @@ class CUWM:
         Returns:
             Natural-language description of the expected UI transition.
         """
-        context = {"action": action, "gui_description": gui_description}
-        if app_name is not None:
-            context["app_name"] = app_name
-        for name, value in context.items():
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"CUWM requires a nonempty {name}.")
-        prompt = render(
-            f"{self._prompt_set}/textual_state_transition.j2",
-            image=IMAGE_ATTACHMENT_MARKER,
-            **context,
+        prompt = render_transition_prompt(
+            self._prompt_set, action, gui_description=gui_description, app_name=app_name
         )
         return self._text_model.generate(screenshot, prompt, system_prompt="")
 
@@ -71,9 +110,7 @@ class CUWM:
         Returns:
             PNG-encoded image of the predicted next GUI state.
         """
-        prompt = render(
-            f"{self._prompt_set}/image_preservation.j2", text_description=text_description
-        )
+        prompt = render_image_edit_prompt(self._prompt_set, text_description)
         return self._image_model.generate(screenshot, prompt)
 
     def predict(

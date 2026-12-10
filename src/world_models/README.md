@@ -62,6 +62,11 @@ description is not a screenshot caption. Keep the complete structured action
 representation, including targeting arguments. Blank textual inputs fail; CUWM
 does not fabricate missing context.
 
+The module functions `render_transition_prompt` and `render_image_edit_prompt` render
+the exact prompts these methods submit. The
+[LoRA training package](../training/README.md) uses them, so fine-tuned models see the
+inference wording.
+
 For dependency injection, construct
 `CUWM(text_model=..., image_model=..., prompt_set="cuwm")` with objects
 implementing these contracts:
