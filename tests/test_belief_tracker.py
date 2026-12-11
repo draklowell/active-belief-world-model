@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -13,12 +14,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 INSTRUCTION = "Copy the table from report.ods into the Writer document."
 BEFORE = b"screenshot-before"
 AFTER = b"screenshot-after"
+PREDICTED_TRANSITION = "The selected cells A1:C10 stay highlighted."
 TRANSITION = ExecutedTransition(
     step=2,
     screenshot=BEFORE,
     tool_call={"name": "key", "arguments": {"keys": ["ctrl", "c"]}},
     action="Press Ctrl+C to copy the selected cells.",
-    predicted_transition="The selected cells A1:C10 stay highlighted.",
+    predicted_transition=PREDICTED_TRANSITION,
 )
 PRIOR = BeliefState(
     step=1,
@@ -112,7 +114,7 @@ def test_structured_update_sends_both_screenshots_without_verification() -> None
     assert screenshots == [BEFORE, AFTER]
     assert tracker.render_belief(PRIOR) in prompt
     assert '{"name": "key", "arguments": {"keys": ["ctrl", "c"]}}' in prompt
-    assert TRANSITION.predicted_transition not in prompt
+    assert PREDICTED_TRANSITION not in prompt
     assert "verifier" not in prompt
     assert set(trace) == {"update_response"}
 
@@ -123,12 +125,24 @@ def test_evu_verifies_the_prediction_before_updating() -> None:
     belief, trace = BeliefTracker(text_model, "evu").update(PRIOR, TRANSITION, AFTER, INSTRUCTION)
     (verify_images, verify_prompt), (update_images, update_prompt) = text_model.requests
     assert verify_images == update_images == [BEFORE, AFTER]
-    assert TRANSITION.predicted_transition in verify_prompt
+    assert PREDICTED_TRANSITION in verify_prompt
     assert INSTRUCTION not in verify_prompt
     assert json.dumps(VERIFICATION) in update_prompt
-    assert TRANSITION.predicted_transition not in update_prompt
+    assert PREDICTED_TRANSITION not in update_prompt
     assert trace["verification"] == VERIFICATION
     assert set(trace) == {"verification_response", "verification", "update_response"}
+    assert belief.claims[1].value == "Cells A1:C10"
+
+
+def test_evu_updates_without_verification_when_the_action_was_not_simulated() -> None:
+    """Update as structured mode when no world-model prediction exists to verify."""
+    text_model = RecordingTextModel([json.dumps(CLIPBOARD_OPERATIONS)])
+    transition = replace(TRANSITION, predicted_transition=None)
+    belief, trace = BeliefTracker(text_model, "evu").update(PRIOR, transition, AFTER, INSTRUCTION)
+    [(screenshots, prompt)] = text_model.requests
+    assert screenshots == [BEFORE, AFTER]
+    assert "verifier" not in prompt
+    assert set(trace) == {"update_response"}
     assert belief.claims[1].value == "Cells A1:C10"
 
 

@@ -73,10 +73,17 @@ Each call to `predict` performs one step:
    call JSON without its description, and the benchmark repeats from
    step 1 until `DONE` or the step limit.
 
-`predict` returns a JSON trace with every candidate, its predicted transition
-`Δ_i(t)`, and the raw selection response, which `scripts/benchmark.py` records
-in the `predict` span of the experiment log. Exceptions from CUWM, such as a truncated
-transition, propagate and fail the task.
+Steps 3 and 4 depend on `selection_input` (see [Selection input](#selection-input)). When
+only one validated candidate remains, it is executed without CUWM or a selection request,
+because neither can change the choice.
+
+`predict` returns a JSON trace with every simulated candidate, its predicted transition
+`Δ_i(t)` (`null` when it was not simulated), and the raw selection response (`null` when no
+selection request was made), which `scripts/benchmark.py` records in the `predict` span of the
+experiment log. A CUWM transition that stops at the text model's `max_tokens`, usually because
+greedy decoding repeats itself, drops only that candidate with a warning; the remaining
+candidates are renumbered for selection. A step whose every transition is dropped returns no
+commands. Other CUWM exceptions propagate and fail the task.
 
 ## Validation
 
@@ -147,7 +154,8 @@ them. A coordinate-free click, which the base agent executes at the current
 cursor position, is rejected because CUWM cannot simulate an unknown target.
 
 One step costs at most `N + 2` chat completions and `N` image edits, one
-completion and one edit per distinct candidate plus generation and selection.
+completion and one edit per distinct candidate plus generation and selection. A step with a
+single candidate costs one completion, the generation.
 
 ## Prompts
 
@@ -226,18 +234,19 @@ Changes to the action selection prompt:
 [`config/agent-qwen3vl-cuwm.toml`](../../../config/agent-qwen3vl-cuwm.toml)
 contains the agent options. Omitted keys use the defaults below.
 
-| Key               | Default                     | Meaning                                                            |
-| ----------------- | --------------------------- | ------------------------------------------------------------------ |
-| `model`           | `"qwen3-vl"`                | Served Qwen3-VL identifier for generation and selection            |
-| `max_tokens`      | `32768`                     | Maximum generated tokens per policy request                        |
-| `temperature`     | `0.0`                       | Policy sampling temperature                                        |
-| `top_p`           | `0.9`                       | Policy nucleus sampling mass                                       |
-| `history_n`       | `4`                         | `K`, previous screenshot and action pairs; `0` disables history    |
-| `coordinate_type` | `"relative"`                | `relative` 1000x1000 grid or `absolute` processed pixels           |
-| `num_options`     | `5`                         | `N`, candidates requested per step                                 |
-| `cuwm_config`     | `"config/cuwm.toml"`        | CUWM TOML configuration; its `prompt_set` becomes `cuwm-qwen3vl`   |
-| `belief_config`   | omitted                     | Belief tracker TOML configuration; omit to act without a belief    |
-| `belief_targets`  | `["policy", "world_model"]` | Components conditioned on the belief; `[]` tracks without using it |
+| Key               | Default                     | Meaning                                                               |
+| ----------------- | --------------------------- | --------------------------------------------------------------------- |
+| `model`           | `"qwen3-vl"`                | Served Qwen3-VL identifier for generation and selection               |
+| `max_tokens`      | `32768`                     | Maximum generated tokens per policy request                           |
+| `temperature`     | `0.0`                       | Policy sampling temperature                                           |
+| `top_p`           | `0.9`                       | Policy nucleus sampling mass                                          |
+| `history_n`       | `4`                         | `K`, previous screenshot and action pairs; `0` disables history       |
+| `coordinate_type` | `"relative"`                | `relative` 1000x1000 grid or `absolute` processed pixels              |
+| `num_options`     | `5`                         | `N`, candidates requested per step                                    |
+| `cuwm_config`     | `"config/cuwm.toml"`        | CUWM TOML configuration; its `prompt_set` becomes `cuwm-qwen3vl`      |
+| `selection_input` | `"image"`                   | Selector input per candidate, see [Selection input](#selection-input) |
+| `belief_config`   | omitted                     | Belief tracker TOML configuration; omit to act without a belief       |
+| `belief_targets`  | `["policy", "world_model"]` | Components conditioned on the belief; `[]` tracks without using it    |
 
 The policy client reads `OPENAI_BASE_URL` and `OPENAI_API_KEY`. The shipped agent
 configuration sets `cuwm_config = "config/cuwm-vllm-omni.toml"`, whose textual stage uses
@@ -254,6 +263,28 @@ uv run python scripts/benchmark.py \
   --agent-config config/agent-qwen3vl-cuwm.toml \
   --tasks evaluation_examples/small.json
 ```
+
+### Selection input
+
+`selection_input` selects what the selector sees for each candidate besides its tool call,
+which covers the Text-only (`Δ_i(t)`), Image-only (`s_i(t+1)`), and Image+Text cells of the
+proposal and the two controls without a world model of
+[arXiv:2610.24372](https://arxiv.org/abs/2610.24372). The `none` control is the proposer top-1:
+the same generation prompt, with the first valid candidate executed.
+
+| Value          | CUWM stages run    | Selector input per candidate          | Requests per step with `N` candidates |
+| -------------- | ------------------ | ------------------------------------- | ------------------------------------- |
+| `"image"`      | textual and visual | `s_i(t+1)`                            | `N + 2` completions, `N` image edits  |
+| `"text"`       | textual            | `Δ_i(t)`                              | `N + 2` completions                   |
+| `"image_text"` | textual and visual | `Δ_i(t)` and `s_i(t+1)`               | `N + 2` completions, `N` image edits  |
+| `"actions"`    | none               | the tool call only (direct evaluator) | 2 completions                         |
+| `"none"`       | none               | no selection, the first candidate     | 1 completion                          |
+
+With `image`, the prompts are unchanged from earlier versions. The other values adapt the
+option list, the simulation note, and the analysis instructions of the selection prompt to
+the predictions shown. With `actions` and `none`, `cuwm_config` is not loaded, so no image
+endpoint is needed, and an EVU belief tracker updates without verification because the
+executed action has no prediction.
 
 ### Active belief
 
@@ -310,10 +341,12 @@ procedure as follows:
     paper's agent backbones are Qwen3-VL-8B, GPT-4.1-mini, GPT-4o, and
     Gemini-2.0-Flash, and its textual transition model is a separately trained
     Qwen2.5-VL-7B.
-08. **Selection input.** The selector sees each option's tool call and
+08. **Selection input.** By default the selector sees each option's tool call and
     predicted screenshot, but not its description or `Δ_i(t)`. This matches the paper's
     image-only setting, which outperformed image plus text with CUWM for all four
-    agents in Table 5. The transitions are only recorded in the returned trace.
+    agents in Table 5. The transitions are then only recorded in the returned trace.
+    `selection_input` switches to the text-only or image plus text setting, or to a
+    control without the world model.
 09. **Goal in simulation.** The task instruction is not passed to CUWM, so
     `Δ_i(t)` depends only on `s(t)` and `a_i(t)`. Appendix A.4.1 states that the
     instruction is passed to the textual model, although the published

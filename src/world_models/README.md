@@ -173,8 +173,8 @@ The textual client accepts `max_tokens` (default 512), `temperature` (default
 preserves screenshot dimensions when encoding the request. Its vision-capable Chat Completions
 endpoint must accept a system prompt and base64 PNG `image_url` user content, and return
 nonempty text in `choices[0].message.content`. Empty replies fail. A reply that stops at
-`max_tokens` raises `TruncatedResponseError`, a `ValueError` subclass that a caller
-can catch to discard one prediction.
+`max_tokens` raises `TruncatedResponseError`, a `ValueError` that the
+[CUWM agent](../agents/qwen3vl_cuwm/README.md) catches to drop that candidate.
 `repetition_penalty` is sent as a vLLM extra sampling parameter, so endpoints without vLLM
 sampling extensions may reject it. The shipped CUWM configurations set `max_tokens = 1024`
 and `repetition_penalty = 1.05`, because greedy transition requests repeated themselves until

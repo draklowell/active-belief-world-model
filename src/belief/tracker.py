@@ -43,14 +43,14 @@ class ExecutedTransition:
         tool_call: Executed tool call with an action `name` and its `arguments`.
         action: One-sentence description of the executed action.
         predicted_transition: World-model prediction of the action's outcome, made before
-            execution, which the `evu` mode verifies.
+            execution, which the `evu` mode verifies, or None when the action was not simulated.
     """
 
     step: int
     screenshot: bytes
     tool_call: dict
     action: str
-    predicted_transition: str
+    predicted_transition: str | None
 
 
 def parse_json_response(response: str, schema: dict) -> dict | None:
@@ -152,7 +152,8 @@ class BeliefTracker:
 
         Every mode sends the screenshots before and after the action with the prior belief. The
         `evu` mode first asks for a verification of the predicted outcome and passes it to the
-        update request; a verification that cannot be parsed keeps the prior belief.
+        update request; a verification that cannot be parsed keeps the prior belief. An action
+        without a prediction is not verified and updates the belief as in `structured` mode.
 
         Args:
             belief: Belief before the action.
@@ -167,7 +168,7 @@ class BeliefTracker:
         screenshots = [transition.screenshot, screenshot]
         trace: dict = {}
         verification = None
-        if self.mode == "evu":
+        if self.mode == "evu" and transition.predicted_transition is not None:
             verify_prompt = render(
                 "belief/verify.j2",
                 action=transition.tool_call,
