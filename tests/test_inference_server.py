@@ -232,6 +232,29 @@ class TestSettings:
             "qwen3-vl-cuwm=PLACEHOLDER/qwen3-vl-8b-cuwm-lora",
         ]
 
+    @pytest.mark.parametrize(
+        ("name", "is_eager"),
+        [
+            ("inference-server-cuwm-teacher.toml", False),
+            ("inference-server-cuwm-teacher-qwen35.toml", False),
+            ("inference-server-cuwm-smoke-l4.toml", True),
+        ],
+    )
+    def test_cuwm_teacher_configuration_reaches_the_vllm_command(
+        self, serve: ModuleType, monkeypatch: pytest.MonkeyPatch, name: str, is_eager: bool
+    ) -> None:
+        settings = load_server_settings(REPO_ROOT / "config" / name)
+        assert settings["colab"]["hostname"] == "teacher-server"
+        for variable, value in build_server_environment(settings, ["vlm"], {}).items():
+            monkeypatch.setenv(variable, value)
+        command = serve.build_vlm_command(serve.read_settings(["vlm"], 1))
+        assert command[2] == settings["vlm"]["model"]
+        assert command[command.index("--served-model-name") + 1] == "cuwm-teacher"
+        assert ("--enforce-eager" in command) is is_eager
+        assert re.fullmatch(r"[0-9a-f]{40}", command[command.index("--revision") + 1])
+        limit = command[command.index("--limit-mm-per-prompt") + 1]
+        assert json.loads(limit) == {"image": 2}
+
     def test_image_matches_docker_inference_server(self) -> None:
         match = re.search(r"^ARG VLLM_OMNI_IMAGE=(\S+)$", DOCKERFILE_PATH.read_text(), re.M)
         assert match is not None
@@ -410,6 +433,50 @@ class TestColab:
         launcher.stop_colab_session("test-session")
         assert called == [["colab", "stop", "-s", "test-session"]]
 
+    @pytest.mark.parametrize(
+        ("should_request_high_mem", "high_mem"), [(False, []), (True, ["--high-mem"])]
+    )
+    def test_run_disables_the_output_timeout_and_forwards_the_gpu(
+        self,
+        launcher: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        should_request_high_mem: bool,
+        high_mem: list[str],
+    ) -> None:
+        commands: list[list[str]] = []
+
+        class FinishedProcess:
+            stdout: list[bytes] = []
+            returncode = 0
+
+            def __init__(self, command: list[str], **_: object) -> None:
+                commands.append(command)
+
+            def wait(self) -> int:
+                return self.returncode
+
+        monkeypatch.setattr(launcher.subprocess, "Popen", FinishedProcess)
+        monkeypatch.setattr(launcher, "write_kernel_core", lambda *_: None)
+        monkeypatch.setattr(launcher, "stop_colab_session", lambda session_name: None)
+        args = launcher.argparse.Namespace(
+            gpu="gpu/G4", should_request_high_mem=should_request_high_mem, session="teacher"
+        )
+        launcher.run_colab(args, load_server_settings(DEFAULT_CONFIG_PATH), ["vlm"])
+        assert commands == [
+            [
+                "colab",
+                "run",
+                "--gpu",
+                "G4",
+                *high_mem,
+                "--timeout",
+                "0",
+                "-s",
+                "teacher",
+                str(launcher.CORE_PATH),
+            ]
+        ]
+
 
 class TestVastai:
     INSTANCE = {
@@ -490,3 +557,4 @@ class TestParseArgs:
         assert args.session == "inference-server"
         assert args.models is None
         assert args.deploy is False
+        assert args.should_request_high_mem is False

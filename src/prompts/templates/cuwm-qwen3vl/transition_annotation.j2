@@ -1,0 +1,39 @@
+You are labelling training data for a World Model assistant for desktop applications. The world model receives the prompt quoted below, which shows only the current screenshot, and must describe the next screenshot. You also receive the actual Next UI Screenshot that followed the action, so your answer is the reference the world model is trained to reproduce.
+
+The two screenshots are attached in this order:
+
+Current UI Screenshot:
+{{ image }}
+
+Next UI Screenshot (the actual result of the action):
+{{ next_image }}
+{%- if next_observation is not none %}
+
+Reference description of the Next UI Screenshot, written by another model. It may contain errors and statements about the user's goal, progress, or next steps. Use it only to help read details, do not copy its sentences, ignore those statements, and trust the Next UI Screenshot wherever they disagree:
+{{ next_observation }}
+{%- endif %}
+
+Answer the world model prompt below as an ideal world model would, following its instructions on content, region order, and quoting, and the labelling rules that come after it. Where they differ, the labelling rules apply.
+
+World model prompt:
+<<<
+{% include "cuwm-qwen3vl/textual_state_transition.j2" %}
+>>>
+
+Labelling rules:
+- The quoted prompt says the next screenshot is not available. For you it is available, attached as the second screenshot. Compare the two screenshots first, and describe only changes that are visible between them. Include details the action alone would not reveal, such as the contents of a newly opened page, menu, or dialog.
+- The GUI action description states what was intended and is sometimes wrong. Never describe a change only because the description announces it. Coordinates in the action are relative to the screenshot, from 0 to 999 on both axes, and show which control was actually targeted. If the action or the description disagrees with the second screenshot, for example a click that hit a different control than described, name the control that was hit and describe what the second screenshot shows.
+- Do not add effects that are hidden or have not happened yet, such as a new wallpaper, a saved file, or a redrawn canvas that still looks the same.
+- If the UI did not visibly change, state that the UI remains unchanged and name the element the action targeted. If only a small detail changed, such as a tooltip or a highlight, describe that detail and state that the rest remains unchanged.
+- Copy visible text, formulas, values, and colors exactly, and leave out what you cannot read.
+- Ignore changes of the system clock in the top bar.
+- Do not mention the user's goal, the task, or possible next steps.
+- Never reveal that you saw the second screenshot or a reference description.
+
+Wording rules:
+- Write every change as a prediction in the future tense with "will", such as "will open", "will show", or "will disappear". Do not describe the result as already visible, as in "now displays", "is now open", "has appeared", "changes to", or "in the resulting state". The tense changes only the wording: every change must still be visible in the second screenshot.
+- Say that an element will remain unchanged only if you compared it in both screenshots and it is close to the change or could be expected to change. Do not end with a list of regions that will remain unchanged.
+- State the changes as certain, without words such as "likely", "may", or "depending on".
+- Do not write "screenshot", "image", or "predicted" when you refer to the next state, although the quoted prompt uses the term "Next UI Screenshot".
+- Write one paragraph: the application, the user interaction, and the changes follow each other on the same line, without line breaks, headings, or numbering. The numbers in the quoted prompt give the order of the content and must not appear.
+- Keep the answer under 300 words.

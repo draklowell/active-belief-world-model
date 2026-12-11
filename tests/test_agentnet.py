@@ -3,9 +3,16 @@ import struct
 import zipfile
 from pathlib import Path
 
+import httpx
 import pytest
 
-from agentnet import inflate_entry, parse_central_directory, png_size, segment_url
+from agentnet import (
+    fetch_entry,
+    inflate_entry,
+    parse_central_directory,
+    png_size,
+    segment_url,
+)
 
 
 def build_archive(files: dict[str, bytes]) -> bytes:
@@ -65,6 +72,44 @@ def test_inflate_entry_roundtrip_and_crc_check() -> None:
         assert inflate_entry(chunk, row["compressed_bytes"], row["crc32"]) == FILES[row["name"]]
         with pytest.raises(ValueError):
             inflate_entry(chunk, row["compressed_bytes"], row["crc32"] ^ 1)
+
+
+def segment_client(segments: dict[str, bytes]) -> httpx.Client:
+    """Build a client that serves byte ranges of in-memory segments by URL path."""
+
+    def serve_range(request: httpx.Request) -> httpx.Response:
+        first, last = request.headers["Range"].removeprefix("bytes=").split("-")
+        return httpx.Response(206, content=segments[request.url.path][int(first) : int(last) + 1])
+
+    return httpx.Client(transport=httpx.MockTransport(serve_range))
+
+
+@pytest.mark.parametrize("bytes_in_first_segment", [10, 28, 40, 60])
+def test_fetch_entry_continues_in_the_next_segment(bytes_in_first_segment: int) -> None:
+    """Check entries split inside the local header, the name or the payload."""
+    archive = build_archive(FILES)
+    for row in parse_central_directory(central_directory(archive)).iter_rows(named=True):
+        boundary = row["offset"] + bytes_in_first_segment
+        client = segment_client({"/z01": archive[:boundary], "/zip": archive[boundary:]})
+        data = fetch_entry(
+            client,
+            "http://host/z01",
+            "http://host/zip",
+            row["offset"],
+            row["compressed_bytes"],
+            row["crc32"],
+        )
+        assert data == FILES[row["name"]]
+
+
+def test_fetch_entry_reads_the_final_segment_without_a_successor() -> None:
+    """Check that an entry near the end of the final segment needs no next segment."""
+    archive = build_archive(FILES)
+    client = segment_client({"/zip": archive})
+    for row in parse_central_directory(central_directory(archive)).iter_rows(named=True):
+        arguments = (row["offset"], row["compressed_bytes"], row["crc32"])
+        data = fetch_entry(client, "http://host/zip", None, *arguments)
+        assert data == FILES[row["name"]]
 
 
 def test_segment_url_uses_zip_for_last_disk() -> None:

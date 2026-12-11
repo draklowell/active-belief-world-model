@@ -1,0 +1,9 @@
+labels = "data/interim/cuwm/labels.jsonl"
+transitions = "data/interim/cuwm/sample.parquet"
+images_dir = "data/raw/agentnet/images"
+output_dir = "data/processed/cuwm"
+image_max_pixels = 1048576
+excluded = [
+    "5a0cae95-c68d-4654-8563-1fe3b3027855/5",
+    "8c71a86c-60e5-40d0-9cca-24678fd33358/11",
+]

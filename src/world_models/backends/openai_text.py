@@ -29,6 +29,8 @@ class OpenAITextModel:
         timeout: Request timeout in seconds.
         repetition_penalty: vLLM repetition penalty, which stops greedy decoding from looping,
             or None to omit it and keep the server default.
+        chat_template_kwargs: Options for the server's chat template, such as
+            `{"enable_thinking": False}` for Qwen3.5, or None to send none.
         role: Purpose recorded on every request span, the CUWM textual stage by default.
     """
 
@@ -41,6 +43,7 @@ class OpenAITextModel:
         api_key_env: str = "OPENAI_API_KEY",
         timeout: float = 120.0,
         repetition_penalty: float | None = None,
+        chat_template_kwargs: dict | None = None,
         role: ModelRole = ModelRole.CUWM_TEXT,
     ) -> None:
         self.model = model
@@ -48,6 +51,7 @@ class OpenAITextModel:
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.repetition_penalty = repetition_penalty
+        self.chat_template_kwargs = chat_template_kwargs
         self.client = OpenAI(
             base_url=base_url if base_url is not None else config("OPENAI_BASE_URL"),
             api_key=config(api_key_env),
@@ -102,11 +106,14 @@ class OpenAITextModel:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": content},
         ]
-        extra_body = (
-            {}
-            if self.repetition_penalty is None
-            else {"repetition_penalty": self.repetition_penalty}
-        )
+        extra_body = {
+            name: value
+            for name, value in (
+                ("repetition_penalty", self.repetition_penalty),
+                ("chat_template_kwargs", self.chat_template_kwargs),
+            )
+            if value is not None
+        }
         logger.info("Requesting text from %s", self.model)
         with span(
             "chat_completion",

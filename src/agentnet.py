@@ -184,13 +184,21 @@ def inflate_entry(chunk: bytes, compressed_bytes: int, crc32: int) -> bytes:
 
 
 def fetch_entry(
-    client: httpx.Client, url: str, offset: int, compressed_bytes: int, crc32: int
+    client: httpx.Client,
+    url: str,
+    next_url: str | None,
+    offset: int,
+    compressed_bytes: int,
+    crc32: int,
 ) -> bytes:
-    """Download one zip entry with a range request and return its uncompressed bytes.
+    """Download one zip entry with range requests and return its uncompressed bytes.
+
+    An entry that reaches the end of its segment continues at the start of the next segment.
 
     Args:
         client: HTTP client used for range requests.
-        url: URL of the segment that holds the entry.
+        url: URL of the segment that holds the start of the entry.
+        next_url: URL of the following segment, or None for the final segment.
         offset: Byte offset of the local file header of the entry.
         compressed_bytes: Length of the compressed payload.
         crc32: Expected CRC32 of the uncompressed content.
@@ -198,8 +206,11 @@ def fetch_entry(
     Returns:
         Uncompressed bytes of the entry.
     """
-    end = offset + 30 + compressed_bytes + LOCAL_HEADER_SLACK
-    chunk = client.get(url, headers={"Range": f"bytes={offset}-{end}"}).content
+    size = 30 + compressed_bytes + LOCAL_HEADER_SLACK
+    chunk = client.get(url, headers={"Range": f"bytes={offset}-{offset + size - 1}"}).content
+    missing = size - len(chunk)
+    if missing > 0 and next_url is not None:
+        chunk += client.get(next_url, headers={"Range": f"bytes=0-{missing - 1}"}).content
     return inflate_entry(chunk, compressed_bytes, crc32)
 
 

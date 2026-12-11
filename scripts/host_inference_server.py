@@ -253,6 +253,7 @@ def run_colab(args: argparse.Namespace, settings: dict[str, Any], models: list[s
     colab_settings = settings["colab"]
     write_kernel_core(settings, colab_settings["hostname"], models, read_secrets())
     accelerator = parse_colab_accelerator(args.gpu or colab_settings["accelerator"])
+    high_mem = ["--high-mem"] if args.should_request_high_mem else []
     for variable, url in build_client_environment(
         build_tailscale_base_urls(colab_settings["hostname"], models)
     ).items():
@@ -261,7 +262,17 @@ def run_colab(args: argparse.Namespace, settings: dict[str, Any], models: list[s
     session_name = args.session
     logger.info("Starting Colab run (session=%s)...", session_name)
     process = subprocess.Popen(
-        ["colab", "run", *accelerator, "-s", session_name, str(CORE_PATH)],
+        [
+            "colab",
+            "run",
+            *accelerator,
+            *high_mem,
+            "--timeout",
+            "0",
+            "-s",
+            session_name,
+            str(CORE_PATH),
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
@@ -500,6 +511,12 @@ def parse_args() -> argparse.Namespace:
         "used by both Modal servers.",
     )
     parser.add_argument("--num-gpus", type=int, help="Vast.ai GPU count override.")
+    parser.add_argument(
+        "--high-mem",
+        dest="should_request_high_mem",
+        action="store_true",
+        help="Request the Colab high-RAM machine shape, needed for the A100 80GB (colab only).",
+    )
     parser.add_argument(
         "--models",
         nargs="+",
