@@ -193,8 +193,9 @@ default (Qwen3-VL-2B on an `L4`, FLUX.2-klein-4B on an `L40S`):
 Two observations affect the benchmark. First, the greedy transition request of
 Qwen3-VL-2B repeated itself until `max_tokens` in 10 of 10 trials on a 1920x1080 test
 screenshot, which makes CUWM raise a truncation error and fail the task. A presence,
-frequency, or repetition penalty ended the loop in one trial each. The shipped sampling
-settings were not changed. Second, FLUX.2-klein preserved the layout of the test screenshot
+frequency, or repetition penalty ended the loop in one trial each. The shipped CUWM
+configurations now set `repetition_penalty = 1.05` and `max_tokens = 1024` for the textual
+stage, and the agent drops a candidate whose transition is still truncated. Second, FLUX.2-klein preserved the layout of the test screenshot
 but garbled small text.
 
 Kaggle, Colab, and Vast.ai launches are covered by unit tests of the generated kernel,

@@ -97,8 +97,10 @@ treated as failures.
 keeps the claim as an explicit gap with a null value and `unknown` certainty. Evidence steps
 are stamped by Python, not by the model.
 
-A response that fails JSON or schema validation is logged, recorded in the trace, and leaves
-the prior belief unchanged. An invalid initialization starts from an empty belief, and an
+An executed action without a world-model prediction, because the step had one candidate or
+the agent's `selection_input` runs no world model, is not verified: the EVU mode updates it
+as the `structured` mode does. A response that fails JSON or schema validation is logged,
+recorded in the trace, and leaves the prior belief unchanged. An invalid initialization starts from an empty belief, and an
 invalid EVU verification skips the update of that step.
 
 ## Configuration

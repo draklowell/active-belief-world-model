@@ -18,7 +18,7 @@ from agents.qwen3vl_cuwm import Qwen3VLCUWMAgent, build_option_schema
 from belief.tracker import BeliefTracker
 from prompts import render
 from world_models import CUWM
-from world_models.backends.openai_text import OpenAITextModel
+from world_models.backends.openai_text import OpenAITextModel, TruncatedResponseError
 from world_models.backends.vllm_omni_image import VLLMOmniImageModel
 
 CANDIDATES = [
@@ -58,11 +58,14 @@ class TextModel:
     def __init__(self) -> None:
         self.prompts: list[str] = []
         self.screenshots: list[bytes] = []
+        self.truncated_calls: set[int] = set()
 
     def generate(self, screenshot: bytes, prompt: str, *, system_prompt: str) -> str:
-        """Record the request and return a numbered transition."""
+        """Record the request and return a numbered transition, or stop at the token limit."""
         self.prompts.append(prompt)
         self.screenshots.append(screenshot)
+        if len(self.prompts) in self.truncated_calls:
+            raise TruncatedResponseError("The text response stopped at max_tokens=1024.")
         return f"Transition {len(self.prompts)}"
 
 
@@ -117,8 +120,13 @@ def agent(
     monkeypatch.setattr(qwen3vl_cuwm, "load_cuwm_config", load_settings)
     monkeypatch.setattr(qwen3vl_cuwm, "build_cuwm", build_world_model)
     built_agent = Qwen3VLCUWMAgent(agent_config)
-    assert loaded_paths == ["config/cuwm.toml"]
-    assert built_settings == [{"text_model": {}, "image_model": {}, "prompt_set": "cuwm-qwen3vl"}]
+    if agent_config.get("selection_input", "image") in ("actions", "none"):
+        assert loaded_paths == built_settings == []
+    else:
+        assert loaded_paths == ["config/cuwm.toml"]
+        assert built_settings == [
+            {"text_model": {}, "image_model": {}, "prompt_set": "cuwm-qwen3vl"}
+        ]
     return built_agent
 
 
@@ -152,7 +160,12 @@ PROMPT_CONTEXTS = {
         "num_options": 2,
         "belief": None,
     },
-    "action_selection": {"instruction": "<g>", "num_options": 2, "belief": None},
+    "action_selection": {
+        "instruction": "<g>",
+        "num_options": 2,
+        "belief": None,
+        "selection_input": "image",
+    },
 }
 
 
@@ -211,13 +224,20 @@ def test_inserted_text_is_not_interpreted_as_a_template() -> None:
         instruction=instruction,
         num_options=3,
         belief=None,
+        selection_input="image",
     )
     assert f"The task instruction is:\n{instruction}\n" in prompt
     tool_call = {"name": "type", "arguments": {"text": "{{ x }} {% raw %} Don't <b>&"}}
     assert render("cuwm-qwen3vl/history_step.j2", step=4, action=tool_call) == (
         "Step 4 executed action:\n" + json.dumps(tool_call)
     )
-    assert render("cuwm-qwen3vl/action_option.j2", index=2, action=tool_call) == (
+    assert render(
+        "cuwm-qwen3vl/action_option.j2",
+        index=2,
+        action=tool_call,
+        transition=None,
+        has_image=True,
+    ) == (
         "Action Option 2:\n - Action:\n```json\n"
         + json.dumps(tool_call)
         + "\n```\n - Predicted State Image: see below."
@@ -286,7 +306,10 @@ def test_selected_scroll_path_is_supplied_to_the_world_model_and_executor(
     option = option_with(
         "scroll", {"coordinate": [201, 175], "pixels": -8, "pointer_path": [[302, 262]]}
     )
-    responses = [completion(json.dumps([option])), completion('{"action_idx": 1}')]
+    responses = [
+        completion(json.dumps([option, CANDIDATES[1]])),
+        completion('{"action_idx": 1}'),
+    ]
     with patch.object(agent._client.chat.completions, "create", side_effect=responses):
         _, actions = agent.predict("Scroll down", observation)
 
@@ -482,6 +505,189 @@ def test_duplicate_candidates_are_simulated_once(
     assert len(text_model.prompts) == len(image_model.prompts) == 2
     selection = mock_create.call_args_list[1].kwargs["messages"]
     assert "between 1 and 2 (inclusive)" in selection[0]["content"][0]["text"]
+
+
+def test_single_candidate_is_executed_without_simulation_or_selection(
+    agent: Qwen3VLCUWMAgent,
+    world_model_backends: tuple[TextModel, ImageModel],
+    observation: dict,
+) -> None:
+    """Skip CUWM and the selection request when only one candidate remains."""
+    text_model, image_model = world_model_backends
+    with patch.object(
+        agent._client.chat.completions,
+        "create",
+        return_value=completion(json.dumps([CANDIDATES[0], CANDIDATES[0]])),
+    ) as mock_create:
+        response, actions = agent.predict("Open example.com", observation)
+    assert mock_create.call_count == 1
+    assert text_model.prompts == image_model.prompts == []
+    assert actions == [f"pyautogui.click({int(500 * 1000 / 999)}, {int(500 * 1000 / 999)})"]
+    assert json.loads(response) == {
+        "candidates": [CANDIDATES[0] | {"transition": None}],
+        "selection": None,
+    }
+    assert agent.actions == [CANDIDATES[0]["tool_call"]]
+
+
+@pytest.mark.parametrize("agent_config", [{"num_options": 3, "history_n": 1}])
+def test_truncated_simulation_drops_only_that_candidate(
+    agent: Qwen3VLCUWMAgent,
+    world_model_backends: tuple[TextModel, ImageModel],
+    observation: dict,
+) -> None:
+    """Keep the task running and number the remaining options consecutively."""
+    text_model, image_model = world_model_backends
+    text_model.truncated_calls = {1}
+    responses = [
+        completion(json.dumps([*CANDIDATES, option_with("wait", {})])),
+        completion('{"action_idx": 1}'),
+    ]
+    with patch.object(
+        agent._client.chat.completions, "create", side_effect=responses
+    ) as mock_create:
+        response, actions = agent.predict("Open example.com", observation)
+    assert len(text_model.prompts) == 3
+    assert len(image_model.prompts) == 2
+    selection = mock_create.call_args_list[1].kwargs["messages"]
+    assert "between 1 and 2 (inclusive)" in selection[0]["content"][0]["text"]
+    assert [candidate["tool_call"]["name"] for candidate in json.loads(response)["candidates"]] == [
+        "terminate",
+        "wait",
+    ]
+    assert actions == ["DONE"]
+
+
+def test_one_untruncated_simulation_is_executed_without_selection(
+    agent: Qwen3VLCUWMAgent,
+    world_model_backends: tuple[TextModel, ImageModel],
+    observation: dict,
+) -> None:
+    """Execute the only candidate left after dropping a truncated simulation."""
+    text_model, _ = world_model_backends
+    text_model.truncated_calls = {2}
+    with patch.object(
+        agent._client.chat.completions,
+        "create",
+        return_value=completion(json.dumps(CANDIDATES)),
+    ) as mock_create:
+        response, actions = agent.predict("Open example.com", observation)
+    assert mock_create.call_count == 1
+    assert json.loads(response)["candidates"] == [CANDIDATES[0] | {"transition": "Transition 1"}]
+    assert len(actions) == 1
+
+
+def test_every_truncated_simulation_executes_nothing(
+    agent: Qwen3VLCUWMAgent,
+    world_model_backends: tuple[TextModel, ImageModel],
+    observation: dict,
+) -> None:
+    """Return no commands and keep history unchanged when no simulation completes."""
+    text_model, _ = world_model_backends
+    text_model.truncated_calls = {1, 2}
+    with patch.object(
+        agent._client.chat.completions,
+        "create",
+        return_value=completion(json.dumps(CANDIDATES)),
+    ) as mock_create:
+        response, actions = agent.predict("Open example.com", observation)
+    assert mock_create.call_count == 1
+    assert json.loads(response) == {"candidates": [], "selection": None}
+    assert actions == []
+    assert agent.actions == agent.screenshots == []
+
+
+@pytest.mark.parametrize(
+    "agent_config, text_calls, image_calls, selection_images, has_text, has_image",
+    [
+        ({"num_options": 2, "history_n": 1}, 2, 2, 3, False, True),
+        ({"num_options": 2, "history_n": 1, "selection_input": "text"}, 2, 0, 1, True, False),
+        (
+            {"num_options": 2, "history_n": 1, "selection_input": "image_text"},
+            2,
+            2,
+            3,
+            True,
+            True,
+        ),
+        ({"num_options": 2, "history_n": 1, "selection_input": "actions"}, 0, 0, 1, False, False),
+    ],
+)
+def test_selection_input_selects_the_predictions_shown_to_the_selector(
+    agent: Qwen3VLCUWMAgent,
+    world_model_backends: tuple[TextModel, ImageModel],
+    observation: dict,
+    text_calls: int,
+    image_calls: int,
+    selection_images: int,
+    has_text: bool,
+    has_image: bool,
+) -> None:
+    """Run only the world-model stages whose predictions the selector receives."""
+    text_model, image_model = world_model_backends
+    responses = [completion(json.dumps(CANDIDATES)), completion('{"action_idx": 2}')]
+    with patch.object(
+        agent._client.chat.completions, "create", side_effect=responses
+    ) as mock_create:
+        response, actions = agent.predict("Open example.com", observation)
+    assert actions == ["DONE"]
+    assert (len(text_model.prompts), len(image_model.prompts)) == (text_calls, image_calls)
+    selection = mock_create.call_args_list[1].kwargs["messages"]
+    system_prompt = selection[0]["content"][0]["text"]
+    assert ("predicted_state_description" in system_prompt) is has_text
+    assert ("predicted_state_image" in system_prompt) is has_image
+    assert ("diffusion artifacts" in system_prompt) is has_image
+    assert count_images(selection[1]) == selection_images
+    option_texts = [
+        part["text"] for part in selection[1]["content"] if "Action Option" in part.get("text", "")
+    ]
+    assert len(option_texts) == 2
+    assert all(
+        ("Predicted State Description:\nTransition" in text) is has_text for text in option_texts
+    )
+    assert all(("Predicted State Image" in text) is has_image for text in option_texts)
+    transitions = [candidate["transition"] for candidate in json.loads(response)["candidates"]]
+    assert transitions == (["Transition 1", "Transition 2"] if text_calls else [None, None])
+
+
+@pytest.mark.parametrize("agent_config", [{"num_options": 2, "selection_input": "none"}])
+def test_no_selection_input_executes_the_first_candidate(
+    agent: Qwen3VLCUWMAgent, observation: dict
+) -> None:
+    """Execute the proposer's first candidate without a world model or selection request."""
+    with patch.object(
+        agent._client.chat.completions,
+        "create",
+        return_value=completion(json.dumps(CANDIDATES[::-1])),
+    ) as mock_create:
+        response, actions = agent.predict("Open example.com", observation)
+    assert mock_create.call_count == 1
+    assert actions == ["DONE"]
+    assert json.loads(response)["selection"] is None
+
+
+def test_unknown_selection_input_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail at construction for a selection input the agent cannot provide."""
+    with pytest.raises(ValueError, match="selection_input"):
+        Qwen3VLCUWMAgent({"selection_input": "video"})
+
+
+def test_literal_newline_in_typed_text_presses_enter(
+    agent: Qwen3VLCUWMAgent, computer_use_tool: dict, observation: dict
+) -> None:
+    """Decode a twice-escaped newline so the executor presses Enter instead of typing it."""
+    option = option_with("type", {"text": "chrome://extensions/\\n"})
+    assert json.dumps(option).count("\\\\n") == 1
+    [candidate] = agent.parse_candidates(json.dumps([option]), computer_use_tool, (1000, 1000))
+    assert candidate["tool_call"]["arguments"] == {"text": "chrome://extensions/\n"}
+    with patch.object(
+        agent._client.chat.completions, "create", return_value=completion(json.dumps([option]))
+    ):
+        _, actions = agent.predict("Open the extensions page", observation)
+    assert actions == [
+        "pyautogui.typewrite('chrome://extensions/', interval=0.03)",
+        "pyautogui.press('enter')",
+    ]
 
 
 def option_with(name: object, arguments: object) -> dict:
@@ -908,8 +1114,10 @@ def test_committed_belief_agent_configurations_build(
     assert built_agent.belief_targets == ("policy", "world_model")
     assert built_agent._belief_tracker is not None
     assert built_agent._belief_tracker.mode == "evu"
-    text_model = built_agent._world_model._text_model
-    image_model = built_agent._world_model._image_model
+    world_model = built_agent._world_model
+    assert world_model is not None
+    text_model = world_model._text_model
+    image_model = world_model._image_model
     assert isinstance(text_model, OpenAITextModel)
     assert isinstance(image_model, VLLMOmniImageModel)
     assert text_model.model == text_model_name

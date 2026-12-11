@@ -1,7 +1,8 @@
 [text_model]
 backend = "openai_compatible_text"
 model = "qwen3-vl-cuwm"
-max_tokens = 512
+max_tokens = 1024
+repetition_penalty = 1.05
 temperature = 0.0
 api_key_env = "OPENAI_API_KEY"
 timeout = 120.0

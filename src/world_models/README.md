@@ -169,10 +169,16 @@ Adding a different API contract requires its adapter and one explicit branch
 in `build_cuwm`.
 
 The textual client accepts `max_tokens` (default 512), `temperature` (default
-0.0), and `timeout` (default 120 seconds). It preserves screenshot dimensions
-when encoding the request. Its vision-capable Chat Completions endpoint must
-accept a system prompt and base64 PNG `image_url` user content, and return
-nonempty text in `choices[0].message.content`. Empty or truncated replies fail.
+0.0), `timeout` (default 120 seconds), and `repetition_penalty` (omitted by default). It
+preserves screenshot dimensions when encoding the request. Its vision-capable Chat Completions
+endpoint must accept a system prompt and base64 PNG `image_url` user content, and return
+nonempty text in `choices[0].message.content`. Empty replies fail. A reply that stops at
+`max_tokens` raises `TruncatedResponseError`, a `ValueError` that the
+[CUWM agent](../agents/qwen3vl_cuwm/README.md) catches to drop that candidate.
+`repetition_penalty` is sent as a vLLM extra sampling parameter, so endpoints without vLLM
+sampling extensions may reject it. The shipped CUWM configurations set `max_tokens = 1024`
+and `repetition_penalty = 1.05`, because greedy transition requests repeated themselves until
+the 512-token limit and failed 3 of 36 tasks of the `small.json` CUWM baseline run.
 
 The image client accepts `max_size` (optional positive longest-side cap),
 `padding_multiple` (positive alignment divisor, default 1), `steps`, `cfg`, `seed`,

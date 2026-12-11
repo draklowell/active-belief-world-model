@@ -20,7 +20,7 @@ from endpoint_retry import ENDPOINT_RETRY_WINDOW_SECONDS
 from prompts import render
 from scripts import run_cuwm
 from world_models import CUWM, CUWMPrediction
-from world_models.backends.openai_text import OpenAITextModel
+from world_models.backends.openai_text import OpenAITextModel, TruncatedResponseError
 from world_models.backends.stable_diffusion_image import StableDiffusionImageModel
 from world_models.backends.vllm_omni_image import VLLMOmniImageModel
 from world_models.config import build_cuwm, load_cuwm_config
@@ -822,6 +822,51 @@ def test_build_cuwm_rejects_an_unknown_image_backend(monkeypatch: pytest.MonkeyP
     }
     with pytest.raises(ValueError, match="Unsupported CUWM visual backend: 'mage_flow'"):
         build_cuwm(settings)
+
+
+@pytest.mark.parametrize("repetition_penalty", [None, 1.05])
+def test_text_model_sends_the_repetition_penalty_and_rejects_truncation(
+    monkeypatch: pytest.MonkeyPatch, screenshot: bytes, repetition_penalty: float | None
+) -> None:
+    """Pass the optional vLLM penalty and raise a dedicated error for a length stop."""
+    bodies: list[dict] = []
+
+    def send_response(
+        client: httpx2.Client, request: httpx2.Request, **options: object
+    ) -> httpx2.Response:
+        bodies.append(json.loads(request.read()))
+        return httpx2.Response(
+            200,
+            request=request,
+            json={
+                "id": "text-response",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "text-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "length",
+                        "message": {"role": "assistant", "content": "The menu opens. " * 64},
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setenv("CUWM_TEST_API_KEY", "test-key")
+    monkeypatch.setattr(httpx2.Client, "send", send_response)
+    model = OpenAITextModel(
+        model="text-model",
+        max_tokens=64,
+        base_url="https://text.test/v1",
+        api_key_env="CUWM_TEST_API_KEY",
+        repetition_penalty=repetition_penalty,
+    )
+    with pytest.raises(TruncatedResponseError, match="max_tokens=64"):
+        model.generate(screenshot, "Predict", system_prompt="")
+    [body] = bodies
+    assert body.get("repetition_penalty") == repetition_penalty
+    assert body["max_tokens"] == 64
 
 
 def test_text_model_attaches_several_screenshots_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
