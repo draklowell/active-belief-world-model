@@ -368,7 +368,10 @@ def save_training_checkpoint(
 
 
 def train_visual_model(
-    config: VisualTrainingConfig, should_resume: bool, mode: str = "train"
+    config: VisualTrainingConfig,
+    should_resume: bool,
+    mode: str = "train",
+    stop_after_step: int | None = None,
 ) -> Path:
     """Train FLUX.2-klein LoRA on prepared screenshot pairs with optional disk caching.
 
@@ -381,6 +384,7 @@ def train_visual_model(
         config: The resolved visual training configuration.
         should_resume: Restore the most recent complete compatible checkpoint.
         mode: Train, smoke, or profile. Bounded modes use separate run names from the CLI.
+        stop_after_step: Stop a bounded smoke run after this optimizer update.
 
     Returns:
         Directory of the final saved LoRA adapter.
@@ -572,7 +576,11 @@ def train_visual_model(
             if step % config.output.logging_steps == 0 or step == total_steps:
                 append_metrics(metrics_path, {"step": step} | values)
                 accelerator.log(values, step=step)
-            is_done = step >= total_steps or monitor.should_stop()
+            is_done = (
+                step >= total_steps
+                or monitor.should_stop()
+                or (stop_after_step is not None and step >= stop_after_step)
+            )
             if step % config.evaluation.eval_steps == 0 or is_done:
                 started = time.monotonic()
                 validation_loss = compute_validation_loss(

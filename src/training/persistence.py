@@ -140,14 +140,34 @@ def restore_run(output: OutputSettings) -> None:
     """Restore the latest valid persistent checkpoint in a fresh local runtime."""
     remote = persistent_run_path(output)
     local = output.output_dir / output.run_name
-    if remote is None or (local / RUN_METADATA_FILE).is_file():
+    if remote is None:
         return
     source = next(
         (path for path in checkpoint_candidates(remote / CHECKPOINTS_DIR) if is_published(path)),
         None,
     )
+    if (local / RUN_METADATA_FILE).is_file():
+        local_checkpoint = next(
+            (
+                path
+                for path in checkpoint_candidates(local / CHECKPOINTS_DIR)
+                if (path / "checkpoint_complete.json").is_file()
+            ),
+            None,
+        )
+        if local_checkpoint is not None and (
+            source is None
+            or int(local_checkpoint.name.removeprefix(CHECKPOINT_PREFIX))
+            >= int(source.name.removeprefix(CHECKPOINT_PREFIX))
+        ):
+            return
     if source is None:
         raise FileNotFoundError(f"No complete synchronized checkpoint at {remote}.")
+    if (local / RUN_METADATA_FILE).is_file():
+        local_run = json.loads((local / RUN_METADATA_FILE).read_text())
+        remote_run = json.loads((source / "run_artifacts" / RUN_METADATA_FILE).read_text())
+        if local_run.get("created_at") != remote_run.get("created_at"):
+            raise FileExistsError(f"Local and persistent run identities differ: {local}.")
     local.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".restore-", dir=local.parent) as temporary:
         staging = Path(temporary) / "payload"
@@ -156,4 +176,12 @@ def restore_run(output: OutputSettings) -> None:
             source, checkpoint, ignore=shutil.ignore_patterns("run_artifacts", PUBLICATION_FILE)
         )
         copy_run_artifacts(source / "run_artifacts", staging)
-        staging.rename(local)
+        existing = Path(temporary) / "previous"
+        if local.exists():
+            local.rename(existing)
+        try:
+            staging.rename(local)
+        except OSError:
+            if existing.exists():
+                existing.rename(local)
+            raise

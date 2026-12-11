@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import pytest
+import torch
 
 from training.config import OutputSettings
 from training.persistence import (
@@ -58,10 +59,23 @@ def test_publish_adapter_as_a_complete_snapshot(tmp_path: Path) -> None:
     assert (published / "best_adapter/adapter_model.safetensors").is_file()
 
 
+def test_restore_recovers_an_incomplete_local_run(tmp_path: Path) -> None:
+    """Replace a partial local checkpoint with the verified persistent copy."""
+    output = output_settings(tmp_path)
+    run = output.output_dir / output.run_name
+    checkpoint = run / "checkpoints/checkpoint-10"
+    checkpoint.mkdir(parents=True)
+    (run / "run.json").write_text('{"created_at": "run-a"}')
+    (checkpoint / "checkpoint_complete.json").write_text("{}")
+    publish_checkpoint(run, checkpoint, output)
+    (checkpoint / "checkpoint_complete.json").unlink()
+
+    restore_run(output)
+    assert (checkpoint / "checkpoint_complete.json").is_file()
+
+
 def test_cuda_preflight_rejects_cpu_only(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail with an actionable error when CUDA is unavailable."""
-    import torch
-
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(RuntimeError, match="CUDA"):
         require_cuda("bf16")

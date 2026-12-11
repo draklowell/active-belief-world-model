@@ -72,7 +72,13 @@ def main() -> None:
     parser.add_argument(
         "--profile-steps", type=int, default=5, help="Optimizer updates for a profiling run."
     )
+    parser.add_argument(
+        "--stop-after-step", type=int, choices=(1,), help="Stop the two-step smoke run early."
+    )
+    parser.add_argument("--resume-smoke", action="store_true", help="Resume a stopped smoke run.")
     args = parser.parse_args()
+    if (args.resume_smoke or args.stop_after_step is not None) and not args.smoke:
+        parser.error("--stop-after-step and --resume-smoke require --smoke.")
     config = load_visual_config(args.config)
     check_visual_config(config)
     if args.check_config:
@@ -113,8 +119,10 @@ def main() -> None:
         )
         config = VisualTrainingConfig.model_validate(settings)
 
-    adapter_dir = train_visual_model(config, args.resume, run_mode)
-    if not args.profile and config.evaluation.generation_samples:
+    adapter_dir = train_visual_model(
+        config, args.resume or args.resume_smoke, run_mode, args.stop_after_step
+    )
+    if not args.profile and args.stop_after_step is None and config.evaluation.generation_samples:
         from training.persistence import publish_run_artifacts
 
         run_dir = adapter_dir.parent
