@@ -125,6 +125,13 @@ sentence differ, so each distinct action is simulated only once. Only validated,
 distinct candidates are simulated by CUWM. If none remain, CUWM and the
 selection request are skipped and the raw candidate response is returned.
 
+The policy sometimes escapes a newline twice in typed text, so the decoded `text` argument
+contains a literal backslash followed by `n`, which PyAutoGUI would type verbatim, for example
+`chrome://extensions/\n` in an address bar. `parse_candidates` replaces every literal `\n` in
+a `text` argument with a newline before deduplication, so CUWM, the selector, the history, and
+the executor all see the newline, which the converter types as an Enter key press. Text that
+should contain a literal backslash followed by `n` cannot be typed.
+
 `parse_selection` validates the selection object against a schema requiring an
 `integer` `action_idx` between 1 and the number of validated candidates.
 JSON Schema integers exclude `true` and `false`, so a boolean is rejected

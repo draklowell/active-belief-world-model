@@ -484,6 +484,16 @@ def test_duplicate_candidates_are_simulated_once(
     assert "between 1 and 2 (inclusive)" in selection[0]["content"][0]["text"]
 
 
+def test_literal_newline_in_typed_text_becomes_a_newline(
+    agent: Qwen3VLCUWMAgent, computer_use_tool: dict
+) -> None:
+    """Decode a twice-escaped newline so the executor presses Enter instead of typing it."""
+    option = option_with("type", {"text": "chrome://extensions/\\n"})
+    assert json.dumps(option).count("\\\\n") == 1
+    [candidate] = agent.parse_candidates(json.dumps([option]), computer_use_tool, (1000, 1000))
+    assert candidate["tool_call"]["arguments"] == {"text": "chrome://extensions/\n"}
+
+
 def option_with(name: object, arguments: object) -> dict:
     """Wrap a tool call in a described option."""
     return {"action": "Act.", "tool_call": {"name": name, "arguments": arguments}}
