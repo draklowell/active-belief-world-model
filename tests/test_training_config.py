@@ -22,9 +22,19 @@ def test_shipped_configurations_validate() -> None:
     textual = load_textual_config(CONFIG_DIR / "textual.toml")
     visual = load_visual_config(CONFIG_DIR / "visual.toml")
     assert data.seed == 2026
-    assert textual.model.model_id == "Qwen/Qwen3-VL-2B-Instruct"
+    inference = load_toml(CONFIG_DIR.parent / "inference-server.toml")
+    assert textual.model.model_id == inference["vlm"]["model"]
+    assert textual.model.revision == "0c351dd01ed87e9c1b53cbc748cba10e6187ff3b"
+    assert (
+        textual.data.dataset_dir
+        == load_data_preparation_config(CONFIG_DIR / "cuwm_export_text.toml").output_dir
+    )
     assert visual.optimization.micro_batch_size == 1
-    assert textual.data.dataset_dir == visual.data.dataset_dir == data.output_dir
+    assert visual.model.inference_model_id == inference["diffusion"]["model"]
+    assert (
+        visual.data.dataset_dir
+        == load_data_preparation_config(CONFIG_DIR / "cuwm_export_edit.toml").output_dir
+    )
 
 
 def test_unknown_keys_are_rejected() -> None:
@@ -76,7 +86,7 @@ def test_textual_pixel_bounds_and_prompt_set_are_checked() -> None:
     ],
 )
 def test_visual_runtime_constraints(table: str, key: str, value: object, message: str) -> None:
-    """Reject visual settings that the Mage-Flow loader and RoPE layout do not support."""
+    """Reject values outside the supported FLUX.2 paired edit path."""
     settings = load_toml(CONFIG_DIR / "visual.toml")
     settings[table][key] = value
     with pytest.raises(ValidationError, match=message):

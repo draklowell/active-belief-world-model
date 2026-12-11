@@ -1,14 +1,14 @@
 [model]
-model_id = "Qwen/Qwen3-VL-2B-Instruct"
-revision = "89644892e4d85e24eaac8bacfd4f463576704203"
+model_id = "Qwen/Qwen3-VL-8B-Instruct"
+revision = "0c351dd01ed87e9c1b53cbc748cba10e6187ff3b"
 prompt_set = "cuwm-qwen3vl"
 attention_implementation = "sdpa"
-max_sequence_length = 4096
+max_sequence_length = 6144
 quantization = "none"
 
 [data]
-dataset_dir = "data/processed/cuwm_transitions"
-image_root = "data/raw/agentnet/images"
+dataset_dir = "data/processed/cuwm_export_text"
+image_root = "data/raw/cuwm"
 
 [data.train_quality]
 excluded_quality = ["incorrect"]
@@ -25,9 +25,9 @@ target_modules = 'model\.language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj
 [optimization]
 learning_rate = 1.0e-4
 weight_decay = 0.0
-epochs = 2
+epochs = 1
 micro_batch_size = 1
-gradient_accumulation_steps = 16
+gradient_accumulation_steps = 8
 warmup_ratio = 0.03
 scheduler = "cosine"
 max_grad_norm = 1.0
@@ -35,20 +35,20 @@ max_grad_norm = 1.0
 [runtime]
 precision = "bf16"
 gradient_checkpointing = true
-dataloader_workers = 4
+dataloader_workers = 2
 pin_memory = true
 seed = 2026
 
 [evaluation]
-eval_steps = 100
-max_eval_samples = 256
-generation_samples = 32
+eval_steps = 50
+max_eval_samples = 32
+generation_samples = 8
 max_new_tokens = 512
-generation_batch_size = 4
+generation_batch_size = 1
 
 [output]
 output_dir = ".artifacts/training/textual"
-run_name = "qwen3vl-2b-cuwm-lora-r16"
+run_name = "qwen3vl-8b-cuwm-lora-r16"
 logging_steps = 10
-save_steps = 100
+save_steps = 50
 save_total_limit = 3

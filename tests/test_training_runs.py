@@ -1,12 +1,10 @@
 import json
-import random
 from pathlib import Path
 
 import polars as pl
 import pytest
 
-from training.config import FlowMatchingSettings, TextualTrainingConfig, load_toml
-from training.flow_matching import sample_noise_level, shift_noise_level
+from training.config import TextualTrainingConfig, load_toml
 from training.latent_cache import cache_entry_path, fingerprint_values, transition_cache_key
 from training.runs import (
     REPOSITORY_ROOT,
@@ -133,20 +131,6 @@ def test_cache_keys_change_with_every_determining_input() -> None:
     assert fingerprint_values({"a": 1, "b": 2}) == fingerprint_values({"b": 2, "a": 1})
 
 
-def test_noise_levels_follow_the_static_shift() -> None:
-    """Map base levels with the Mage-Flow shift and sample reproducibly in the unit interval."""
-    assert shift_noise_level(0.5, 6.0) == pytest.approx(6 / 7)
-    assert shift_noise_level(1.0, 6.0) == pytest.approx(1.0)
-    assert shift_noise_level(0.3, 1.0) == pytest.approx(0.3)
-    for sampling in ("uniform", "logit_normal"):
-        settings = FlowMatchingSettings(timestep_sampling=sampling)
-        random.seed(2026)
-        first = [sample_noise_level(settings) for _ in range(100)]
-        random.seed(2026)
-        assert first == [sample_noise_level(settings) for _ in range(100)]
-        assert all(0.0 <= sigma < 1.0 for sigma in first)
-
-
 def test_describe_run_records_model_data_and_prompt_identity(tmp_path: Path) -> None:
     """Describe a run by its base model, adapter, selections, prompt, and dataset version."""
     (tmp_path / "dataset.json").write_text(
@@ -159,7 +143,7 @@ def test_describe_run_records_model_data_and_prompt_identity(tmp_path: Path) -> 
     template = "cuwm-qwen3vl/textual_state_transition.j2"
     metadata = describe_run("textual", config, {"train": (samples, {"selected": 1})}, template)
     assert metadata["base_model"] == {
-        "model_id": "Qwen/Qwen3-VL-2B-Instruct",
+        "model_id": config.model.model_id,
         "revision": config.model.revision,
     }
     assert metadata["lora"]["rank"] == config.lora.rank

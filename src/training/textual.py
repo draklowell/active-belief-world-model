@@ -1,12 +1,17 @@
 import logging
+import math
+import shutil
 import time
+from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
 
 import polars as pl
 import torch
 from accelerate import PartialState
-from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
+from peft import LoraConfig, PeftModel, get_peft_model, get_peft_model_state_dict
+from torch import nn
+from torch.nn import functional
 from torch.utils.data import DataLoader, Dataset
 from transformers import (
     AutoProcessor,
@@ -20,15 +25,18 @@ from transformers import (
     TrainerControl,
     TrainerState,
     TrainingArguments,
+    set_seed,
 )
-from transformers.trainer import TRAINER_STATE_NAME
+from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLCausalLMOutputWithPast
 
 from experiment_log import write_json
 from training.config import LoraSettings, TextualModelSettings, TextualTrainingConfig
 from training.images import load_rgb_image
 from training.metrics import aggregate_metrics
+from training.persistence import publish_checkpoint, publish_run_artifacts, restore_run
 from training.runs import (
     ADAPTER_DIR,
+    CHECKPOINT_PREFIX,
     CHECKPOINTS_DIR,
     METRICS_FILE,
     append_metrics,
@@ -39,6 +47,7 @@ from training.runs import (
     prepare_run_directory,
     record_run_metadata,
 )
+from training.runtime import RunMonitor, check_persistent_storage, require_cuda
 from training.selection import select_textual_split
 from training.sequences import IGNORE_INDEX, build_completion_labels, pad_right
 from training.splits import order_deterministically
@@ -52,6 +61,8 @@ VISION_TOKENS = ("<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video
 SEQUENCE_KEYS = ("input_ids", "attention_mask", "mm_token_type_ids")
 QUANTIZATION_SKIPPED_MODULES = ["visual", "lm_head"]
 TRAINING_METADATA_FILE = "training_metadata.json"
+CHECKPOINT_COMPLETE = "checkpoint_complete.json"
+BEST_ADAPTER_DIRECTORY = "best_adapter"
 EVALUATION_METRICS = (
     "supervised_loss",
     "reached_token_limit",
@@ -190,8 +201,7 @@ def collate_transition_batch(examples: list[dict], pad_token_id: int) -> dict[st
         pad_token_id: Tokenizer padding token.
 
     Returns:
-        Model inputs with `input_ids`, `attention_mask`, `labels`, optional
-        `mm_token_type_ids`, `pixel_values`, and `image_grid_thw`.
+        Model inputs and preceding positions that predict supervised tokens.
     """
     padding_values = {
         "input_ids": pad_token_id,
@@ -206,7 +216,43 @@ def collate_transition_batch(examples: list[dict], pad_token_id: int) -> dict[st
     }
     batch["pixel_values"] = torch.cat([example["pixel_values"] for example in examples])
     batch["image_grid_thw"] = torch.cat([example["image_grid_thw"] for example in examples])
+    batch["completion_positions"] = (
+        batch["labels"][:, 1:].ne(IGNORE_INDEX).any(dim=0).nonzero(as_tuple=True)[0]
+    )
     return batch
+
+
+def completion_loss(
+    model: nn.Module,
+    inputs: dict[str, torch.Tensor],
+    num_items_in_batch: torch.Tensor | int | None = None,
+) -> tuple[torch.Tensor, Qwen3VLCausalLMOutputWithPast]:
+    """Compute causal cross-entropy without projecting masked prompt positions into vocabulary.
+
+    Args:
+        model: Qwen3-VL with `logits_to_keep` support.
+        inputs: Collated image, token, label, and supervision position tensors.
+        num_items_in_batch: Supervised token count over an accumulation window, when training.
+
+    Returns:
+        Completion loss and model output with logits only at supervised prediction positions.
+    """
+    positions = inputs["completion_positions"]
+    labels = inputs["labels"][:, positions + 1]
+    model_inputs = {
+        key: value for key, value in inputs.items() if key not in {"labels", "completion_positions"}
+    }
+    outputs = model(**model_inputs, logits_to_keep=positions, use_cache=False)
+    logits = outputs.logits.float()
+    loss = functional.cross_entropy(
+        logits.flatten(end_dim=1),
+        labels.flatten().to(logits.device),
+        ignore_index=IGNORE_INDEX,
+        reduction="mean" if num_items_in_batch is None else "sum",
+    )
+    if num_items_in_batch is not None:
+        loss = loss / torch.as_tensor(num_items_in_batch, device=loss.device)
+    return loss, outputs
 
 
 def summarize_example_lengths(examples: list[dict]) -> list[dict]:
@@ -268,6 +314,7 @@ def add_textual_lora(
     settings: LoraSettings,
     is_quantized: bool,
     should_checkpoint_gradients: bool,
+    revision: str | None = None,
 ) -> PeftModel:
     """Freeze the pretrained model and attach trainable LoRA adapters to the target modules.
 
@@ -279,19 +326,17 @@ def add_textual_lora(
         settings: LoRA hyperparameters and target modules.
         is_quantized: Prepare 4-bit base weights for adapter training.
         should_checkpoint_gradients: Make embedding outputs require gradients for checkpointing.
+        revision: Pinned base revision stored in the adapter configuration.
 
     Returns:
         PEFT model whose only trainable parameters are the adapters.
     """
     model.requires_grad_(False)
-    if is_quantized:
-        model = prepare_model_for_kbit_training(
-            model,
-            use_gradient_checkpointing=should_checkpoint_gradients,
-            gradient_checkpointing_kwargs={"use_reentrant": False},
-        )
-    elif should_checkpoint_gradients:
-        model.enable_input_require_grads()
+    if is_quantized and not getattr(model, "is_loaded_in_4bit", False):
+        raise ValueError("QLoRA requires a loaded 4-bit base model.")
+    model.config.use_cache = False
+    if should_checkpoint_gradients:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     lora_config = LoraConfig(
         r=settings.rank,
         lora_alpha=settings.alpha,
@@ -300,18 +345,36 @@ def add_textual_lora(
         bias="none",
         task_type="CAUSAL_LM",
     )
-    return get_peft_model(model, lora_config)
+    adapted = get_peft_model(model, lora_config, revision=revision)
+    trainable = [name for name, parameter in adapted.named_parameters() if parameter.requires_grad]
+    if not trainable or any(
+        ".language_model." not in name or ".lora_" not in name for name in trainable
+    ):
+        raise ValueError("Textual fine-tuning must train only language-model LoRA projections.")
+    return adapted
 
 
 class RunMetricsRecorder(TrainerCallback):
     """Trainer callback that appends logs, peak GPU memory, and throughput to the run.
 
     Args:
-        metrics_path: Metrics JSON Lines file of the run.
+        run_dir: Local run and checkpoint directory.
+        config: Resolved training settings.
+        monitor: Per-run timing and checkpoint cadence.
+        stop_at_step: Optional absolute step used to interrupt a resume smoke test.
     """
 
-    def __init__(self, metrics_path: Path) -> None:
-        self.metrics_path = metrics_path
+    def __init__(
+        self,
+        run_dir: Path,
+        config: TextualTrainingConfig,
+        monitor: RunMonitor,
+        stop_at_step: int | None,
+    ) -> None:
+        self.run_dir = run_dir
+        self.config = config
+        self.monitor = monitor
+        self.stop_at_step = stop_at_step
         self.previous_time: float | None = None
         self.previous_tokens = 0
 
@@ -345,7 +408,229 @@ class RunMetricsRecorder(TrainerCallback):
             )
         self.previous_time = now
         self.previous_tokens = tokens
-        append_metrics(self.metrics_path, record)
+        append_metrics(self.run_dir / METRICS_FILE, record)
+        if any(
+            not math.isfinite(float(record[key]))
+            for key in ("loss", "eval_loss", "grad_norm")
+            if key in record
+        ):
+            raise RuntimeError(f"Nonfinite textual training metric at step {state.global_step}.")
+
+    def on_step_end(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        **kwargs: object,
+    ) -> TrainerControl:
+        """Record timing and request checkpoints at validation or a run boundary."""
+        if state.is_world_process_zero:
+            self.monitor.finish_step(state.global_step, {"epoch": state.epoch})
+        has_budget_expired = self.monitor.should_stop() or (
+            self.stop_at_step is not None and state.global_step >= self.stop_at_step
+        )
+        if state.global_step >= state.max_steps or has_budget_expired:
+            control.should_evaluate = True
+            control.should_training_stop = True
+        control.should_save |= control.should_evaluate or self.monitor.should_checkpoint()
+        return control
+
+    def on_save(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        **kwargs: object,
+    ) -> None:
+        """Mark a complete Trainer checkpoint and publish it with the best inference adapter."""
+        if not state.is_world_process_zero:
+            return
+        started = time.monotonic()
+        checkpoint = self.run_dir / CHECKPOINTS_DIR / f"{CHECKPOINT_PREFIX}{state.global_step}"
+        if state.best_global_step == state.global_step:
+            best = self.run_dir / BEST_ADAPTER_DIRECTORY
+            best.mkdir(exist_ok=True)
+            for name in ("adapter_config.json", "adapter_model.safetensors"):
+                shutil.copy2(checkpoint / name, best / name)
+            write_json(
+                best / TRAINING_METADATA_FILE,
+                {"global_step": state.global_step, "validation_loss": state.best_metric},
+            )
+        write_json(checkpoint / CHECKPOINT_COMPLETE, {"step": state.global_step})
+        publish_checkpoint(self.run_dir, checkpoint, self.config.output)
+        self.monitor.record_event("checkpoint", time.monotonic() - started)
+        self.monitor.mark_checkpoint()
+
+
+class CompletionTrainer(Trainer):
+    """Hugging Face Trainer with sparse completion loss and stage timing."""
+
+    def __init__(
+        self,
+        monitor: RunMonitor,
+        model: PeftModel,
+        args: TrainingArguments,
+        data_collator: Callable[[list[dict]], dict[str, torch.Tensor]],
+        train_dataset: Dataset,
+        eval_dataset: Dataset,
+        processing_class: ProcessorMixin,
+        callbacks: list[TrainerCallback],
+    ) -> None:
+        super().__init__(
+            model=model,
+            args=args,
+            data_collator=data_collator,
+            train_dataset=train_dataset,
+            eval_dataset=eval_dataset,
+            processing_class=processing_class,
+            callbacks=callbacks,
+        )
+        self.monitor = monitor
+        self.model_accepts_loss_kwargs = True
+
+    def compute_loss(
+        self,
+        model: nn.Module,
+        inputs: dict[str, torch.Tensor],
+        return_outputs: bool = False,
+        num_items_in_batch: torch.Tensor | int | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, Qwen3VLCausalLMOutputWithPast]:
+        """Normalize completion-token sums over the current accumulation window."""
+        loss, outputs = completion_loss(model, inputs, num_items_in_batch)
+        if self.args.average_tokens_across_devices and num_items_in_batch is not None:
+            loss = loss * self.accelerator.num_processes
+        return (loss, outputs) if return_outputs else loss
+
+    def get_batch_samples(
+        self, epoch_iterator: Iterator, num_batches: int, device: torch.device
+    ) -> tuple[list, torch.Tensor | int | None]:
+        """Time retrieval of microbatches and their loss normalization counts."""
+        started = time.monotonic()
+        batch = super().get_batch_samples(epoch_iterator, num_batches, device)
+        if self.is_world_process_zero():
+            self.monitor.record_event("dataloader", time.monotonic() - started)
+        return batch
+
+    def training_step(
+        self,
+        model: nn.Module,
+        inputs: dict[str, torch.Tensor],
+        num_items_in_batch: torch.Tensor | int | None = None,
+    ) -> torch.Tensor:
+        """Measure a forward and backward pass on the configured hardware."""
+        self.monitor.start_microstep()
+        loss = super().training_step(model, inputs, num_items_in_batch)
+        self.monitor.finish_microstep(inputs["input_ids"].shape[0])
+        return loss
+
+    def evaluate(
+        self,
+        eval_dataset: Dataset | dict[str, Dataset] | None = None,
+        ignore_keys: list[str] | None = None,
+        metric_key_prefix: str = "eval",
+    ) -> dict[str, float]:
+        """Measure validation overhead and return the Trainer loss metrics."""
+        started = time.monotonic()
+        metrics = super().evaluate(eval_dataset, ignore_keys, metric_key_prefix)
+        if self.is_world_process_zero():
+            self.monitor.record_event("validation", time.monotonic() - started)
+        return metrics
+
+
+class TextualProbeChecks(TrainerCallback):
+    """Verify adapter updates and that the smoke optimizer leaves the backbone frozen."""
+
+    def __init__(self, model: PeftModel) -> None:
+        self.adapter_before = {
+            name: tensor.detach().cpu().clone()
+            for name, tensor in get_peft_model_state_dict(model).items()
+        }
+        self.frozen = {}
+        self.has_finite_gradients = False
+        self.model = model
+
+    def on_train_begin(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        **kwargs: object,
+    ) -> None:
+        """Record mutation counters for all frozen tensors once placement is complete."""
+        self.frozen = {
+            name: (parameter, parameter._version)
+            for name, parameter in self.model.named_parameters()
+            if not parameter.requires_grad
+        }
+
+    def on_pre_optimizer_step(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        **kwargs: object,
+    ) -> None:
+        """Reject nonfinite adapter gradients or leaked frozen-parameter gradients."""
+        gradients = []
+        for parameter in self.model.parameters():
+            if parameter.requires_grad and parameter.grad is not None:
+                gradients.append(parameter.grad)
+            elif not parameter.requires_grad and parameter.grad is not None:
+                raise RuntimeError("The frozen Qwen3-VL backbone received a gradient.")
+        if not gradients or not bool(
+            torch.stack([grad.isfinite().all() for grad in gradients]).all()
+        ):
+            raise RuntimeError("Missing or nonfinite Qwen3-VL LoRA gradients.")
+        self.has_finite_gradients |= bool(
+            torch.stack([torch.count_nonzero(grad) > 0 for grad in gradients]).any()
+        )
+
+    def verify(self) -> None:
+        """Require a real adapter update and unchanged frozen parameter tensors."""
+        after = get_peft_model_state_dict(self.model)
+        if not self.has_finite_gradients or not any(
+            not torch.equal(tensor.detach().cpu(), self.adapter_before[name])
+            for name, tensor in after.items()
+        ):
+            raise RuntimeError("The Qwen3-VL LoRA weights did not update.")
+        parameters = dict(self.model.named_parameters())
+        if any(
+            parameters[name] is not parameter or parameter._version != version
+            for name, (parameter, version) in self.frozen.items()
+        ):
+            raise RuntimeError("A frozen Qwen3-VL backbone tensor was modified.")
+
+
+def build_textual_probe_config(config: TextualTrainingConfig, mode: str) -> TextualTrainingConfig:
+    """Derive an independent bounded smoke, profile, or small-subset overfit run."""
+    steps, eval_steps, batch_accumulation, eval_samples, generation_samples = {
+        "smoke": (4, 2, 1, 1, 1),
+        "profile": (5, 5, config.optimization.gradient_accumulation_steps, 1, 1),
+        "overfit": (24, 8, 1, 4, 1),
+    }[mode]
+    return config.model_copy(
+        update={
+            "optimization": config.optimization.model_copy(
+                update={"max_steps": steps, "gradient_accumulation_steps": batch_accumulation}
+            ),
+            "evaluation": config.evaluation.model_copy(
+                update={
+                    "eval_steps": eval_steps,
+                    "max_eval_samples": eval_samples,
+                    "generation_samples": generation_samples,
+                    "generation_batch_size": 1,
+                    "max_new_tokens": min(config.evaluation.max_new_tokens, 64),
+                }
+            ),
+            "output": config.output.model_copy(
+                update={
+                    "run_name": f"{config.output.run_name}-{mode}",
+                    "logging_steps": 1,
+                    "save_steps": eval_steps,
+                }
+            ),
+        }
+    )
 
 
 def build_training_arguments(config: TextualTrainingConfig, run_dir: Path) -> TrainingArguments:
@@ -395,25 +680,45 @@ def build_training_arguments(config: TextualTrainingConfig, run_dir: Path) -> Tr
         prediction_loss_only=True,
         ddp_find_unused_parameters=False,
         include_num_input_tokens_seen=True,
+        metric_for_best_model="eval_loss",
+        greater_is_better=False,
+        logging_nan_inf_filter=False,
     )
 
 
-def train_textual_model(config: TextualTrainingConfig, should_resume: bool) -> Path:
+def train_textual_model(
+    config: TextualTrainingConfig,
+    should_resume: bool,
+    mode: str = "train",
+    stop_at_step: int | None = None,
+) -> Path:
     """Fine-tune Qwen3-VL LoRA adapters on annotated textual transitions.
 
     Select training and validation transitions, record run metadata with dataset and prompt
     fingerprints, load the frozen base model with adapters, and train with the Hugging Face
     Trainer, which handles mixed precision, gradient accumulation, checkpointing, and
-    distributed execution. Resuming restores the adapter, optimizer, scheduler, step, and
+    single-GPU checkpointing. Resuming restores the adapter, optimizer, scheduler, step, and
     random state of the latest checkpoint after verifying that data and model are unchanged.
 
     Args:
         config: Textual training configuration.
         should_resume: Continue the run named in the configuration from its latest checkpoint.
+        mode: Full training, a smoke run, a short profiling run, or a small-subset overfit probe.
+        stop_at_step: Optional absolute step at which to simulate an interrupted smoke run.
 
     Returns:
         Directory of the final LoRA adapter.
     """
+    cuda_environment = require_cuda(
+        config.runtime.precision, config.model.attention_implementation, config.model.quantization
+    )
+    check_persistent_storage(config.output.persistent_dir)
+    state = PartialState()
+    if state.num_processes != 1 or torch.cuda.device_count() != 1:
+        raise RuntimeError("Textual training uses one visible CUDA GPU. Set CUDA_VISIBLE_DEVICES.")
+    if should_resume:
+        restore_run(config.output)
+    set_seed(config.runtime.seed)
     train_samples, train_counts = select_textual_split(config, "train")
     validation_samples, validation_counts = select_textual_split(config, "validation")
     validation_samples = order_deterministically(
@@ -424,6 +729,11 @@ def train_textual_model(config: TextualTrainingConfig, should_resume: bool) -> P
             f"Training needs nonempty splits; train {train_counts}, "
             f"validation {validation_counts}."
         )
+    if mode == "overfit":
+        train_samples = order_deterministically(train_samples, config.runtime.seed, 4)
+        validation_samples = train_samples
+        train_counts = {"selected": train_samples.height}
+        validation_counts = train_counts
     template = f"{config.model.prompt_set}/textual_state_transition.j2"
     run_metadata = describe_run(
         "textual",
@@ -434,19 +744,17 @@ def train_textual_model(config: TextualTrainingConfig, should_resume: bool) -> P
         },
         template,
     )
+    run_metadata["environment"]["cuda"] = cuda_environment
     run_dir = check_run_directory(config.output.output_dir, config.output.run_name, should_resume)
     check_resume_compatibility(run_dir, run_metadata)
     checkpoint = (
-        latest_checkpoint(run_dir / CHECKPOINTS_DIR, TRAINER_STATE_NAME) if should_resume else None
+        latest_checkpoint(run_dir / CHECKPOINTS_DIR, CHECKPOINT_COMPLETE) if should_resume else None
     )
     if should_resume and checkpoint is None:
-        logger.warning("No complete checkpoint in %s; restarting the run from step 0", run_dir)
-    state = PartialState()
-    state.wait_for_everyone()
-    if state.is_main_process:
-        prepare_run_directory(config.output.output_dir, config.output.run_name, should_resume)
-        record_run_metadata(run_dir, run_metadata, checkpoint)
-    state.wait_for_everyone()
+        raise FileNotFoundError(f"No complete textual checkpoint to resume in {run_dir}.")
+    prepare_run_directory(config.output.output_dir, config.output.run_name, should_resume)
+    record_run_metadata(run_dir, run_metadata, checkpoint)
+    load_started = time.monotonic()
     processor, tokenizer = load_text_processors(config.model)
     image_kwargs = build_image_kwargs(config.model)
     datasets = [
@@ -468,7 +776,11 @@ def train_textual_model(config: TextualTrainingConfig, should_resume: bool) -> P
         {"": state.local_process_index} if is_quantized else None,
     )
     model = add_textual_lora(
-        model, config.lora, is_quantized, config.runtime.gradient_checkpointing
+        model,
+        config.lora,
+        is_quantized,
+        config.runtime.gradient_checkpointing,
+        config.model.revision,
     )
     arguments = build_training_arguments(config, run_dir)
     trainable_parameters, total_parameters = model.get_nb_trainable_parameters()
@@ -483,36 +795,71 @@ def train_textual_model(config: TextualTrainingConfig, should_resume: bool) -> P
         len(datasets[0]),
         len(datasets[1]),
     )
-    trainer = Trainer(
+    monitor = RunMonitor(run_dir, config)
+    monitor.record_event("setup", time.monotonic() - load_started)
+    probe_checks = TextualProbeChecks(model) if mode in {"smoke", "overfit"} else None
+    callbacks: list[TrainerCallback] = [RunMetricsRecorder(run_dir, config, monitor, stop_at_step)]
+    if probe_checks is not None:
+        callbacks.append(probe_checks)
+    trainer = CompletionTrainer(
+        monitor=monitor,
         model=model,
         args=arguments,
         data_collator=partial(collate_transition_batch, pad_token_id=tokenizer.pad_token_id),
         train_dataset=datasets[0],
         eval_dataset=datasets[1],
         processing_class=processor,
-        callbacks=[RunMetricsRecorder(run_dir / METRICS_FILE)],
+        callbacks=callbacks,
     )
+    initial_loss = trainer.evaluate()["eval_loss"] if mode == "overfit" else None
     result = trainer.train(resume_from_checkpoint=str(checkpoint) if checkpoint else None)
-    final_metrics = trainer.evaluate()
+    final_loss = next(
+        (
+            record["eval_loss"]
+            for record in reversed(trainer.state.log_history)
+            if "eval_loss" in record and record.get("step") == trainer.state.global_step
+        ),
+        None,
+    )
+    if final_loss is None:
+        final_loss = trainer.evaluate()["eval_loss"]
+    if probe_checks is not None:
+        probe_checks.verify()
     adapter_dir = run_dir / ADAPTER_DIR
-    if trainer.is_world_process_zero():
-        model.save_pretrained(str(adapter_dir), safe_serialization=True)
-        write_json(
-            adapter_dir / TRAINING_METADATA_FILE,
-            {
-                "stage": "textual",
-                "base_model": {
-                    "model_id": config.model.model_id,
-                    "revision": config.model.revision,
-                },
-                "prompt_set": config.model.prompt_set,
-                "global_step": trainer.state.global_step,
-                "train_metrics": result.metrics,
-                "validation_metrics": final_metrics,
-                "trainable_parameters": trainable_parameters,
-                "total_parameters": total_parameters,
-            },
+    model.save_pretrained(str(adapter_dir), safe_serialization=True)
+    write_json(
+        adapter_dir / TRAINING_METADATA_FILE,
+        {
+            "stage": "textual",
+            "base_model": run_metadata["base_model"],
+            "prompt_set": config.model.prompt_set,
+            "global_step": trainer.state.global_step,
+            "train_metrics": result.metrics,
+            "validation_loss": final_loss,
+            "best_validation_loss": trainer.state.best_metric,
+            "best_step": trainer.state.best_global_step,
+            "trainable_parameters": trainable_parameters,
+            "total_parameters": total_parameters,
+            "verified_adapter_update": probe_checks is not None,
+        },
+    )
+    publish_run_artifacts(run_dir, config.output)
+    if initial_loss is not None and final_loss >= initial_loss:
+        raise RuntimeError("The bounded textual overfit probe did not reduce training-set loss.")
+    if config.evaluation.generation_samples and mode != "profile":
+        started = time.monotonic()
+        best = run_dir / BEST_ADAPTER_DIRECTORY
+        verify_and_select_textual_adapter(
+            model, adapter_dir, best if best.is_dir() else adapter_dir
         )
+        validation_dir = run_dir / "validation"
+        validation_metrics = generate_textual_predictions(
+            config, model, processor, tokenizer, validation_samples, validation_dir
+        )
+        if mode == "smoke" and not validation_metrics.get("nonempty_predictions"):
+            raise RuntimeError("Textual smoke adapter did not generate a nonempty completion.")
+        monitor.record_event("generation", time.monotonic() - started)
+        publish_run_artifacts(run_dir, config.output)
     return adapter_dir
 
 
@@ -571,10 +918,34 @@ def load_adapted_textual_model(
     Returns:
         Model in evaluation mode.
     """
-    model = load_textual_model(config.model, config.runtime.precision, "auto")
+    require_cuda(
+        config.runtime.precision, config.model.attention_implementation, config.model.quantization
+    )
+    model = load_textual_model(
+        config.model, config.runtime.precision, {"": torch.cuda.current_device()}
+    )
     if adapter_dir is not None:
         model = PeftModel.from_pretrained(model, adapter_dir)
     return model.eval()
+
+
+def verify_and_select_textual_adapter(
+    model: PeftModel, final_adapter: Path, generation_adapter: Path
+) -> None:
+    """Reload exported LoRA tensors on the resident base and activate the generation adapter."""
+    expected = get_peft_model_state_dict(model)
+    model.load_adapter(final_adapter, "verify_final", strict_adapter_check="error")
+    reloaded = get_peft_model_state_dict(model, adapter_name="verify_final")
+    if expected.keys() != reloaded.keys() or any(
+        not torch.equal(tensor, reloaded[name]) for name, tensor in expected.items()
+    ):
+        raise RuntimeError("Reloaded textual adapter does not match the trained adapter.")
+    if generation_adapter != final_adapter:
+        model.load_adapter(generation_adapter, "verify_best", strict_adapter_check="error")
+        model.set_adapter("verify_best")
+    else:
+        model.set_adapter("verify_final")
+    model.eval()
 
 
 @torch.no_grad()
@@ -599,12 +970,34 @@ def evaluate_textual_model(
         Summary with averaged loss and length statistics.
     """
     samples, counts = select_textual_split(config, split)
+    processor, tokenizer = load_text_processors(config.model)
+    model = load_adapted_textual_model(config, adapter_dir)
+    metrics = generate_textual_predictions(config, model, processor, tokenizer, samples, output_dir)
+    summary = {
+        "adapter": str(adapter_dir) if adapter_dir is not None else None,
+        "base_model": {"model_id": config.model.model_id, "revision": config.model.revision},
+        "split": split,
+        "selection": counts,
+        "metrics": metrics,
+    }
+    write_json(output_dir / "summary.json", summary)
+    return summary
+
+
+@torch.no_grad()
+def generate_textual_predictions(
+    config: TextualTrainingConfig,
+    model: Qwen3VLForConditionalGeneration | PeftModel,
+    processor: ProcessorMixin,
+    tokenizer: PreTrainedTokenizerBase,
+    samples: pl.DataFrame,
+    output_dir: Path,
+) -> dict:
+    """Generate from current screenshots and save a deterministic set of predictions."""
     subset = order_deterministically(
         samples, config.runtime.seed, config.evaluation.generation_samples
     )
-    processor, tokenizer = load_text_processors(config.model)
     image_kwargs = build_image_kwargs(config.model)
-    model = load_adapted_textual_model(config, adapter_dir)
     generate = getattr(model, "generate")
     dataset = TransitionTextDataset(
         subset,
@@ -623,14 +1016,15 @@ def evaluate_textual_model(
     for start in range(0, subset.height, batch_size):
         batch_records = subset.slice(start, batch_size).to_dicts()
         losses = [
-            model(
-                **{
+            completion_loss(
+                model,
+                {
                     key: value.to(model.device)
                     for key, value in collate_transition_batch(
                         [dataset[start + offset]], pad_token_id
                     ).items()
-                }
-            ).loss.item()
+                },
+            )[0].item()
             for offset in range(len(batch_records))
         ]
         prompts = [
@@ -654,7 +1048,10 @@ def evaluate_textual_model(
             **image_kwargs,
         ).to(model.device)
         generated = generate(
-            **inputs, max_new_tokens=config.evaluation.max_new_tokens, do_sample=False
+            **inputs,
+            max_new_tokens=config.evaluation.max_new_tokens,
+            do_sample=False,
+            use_cache=True,
         )[:, inputs["input_ids"].shape[1] :]
         predictions = tokenizer.batch_decode(generated, skip_special_tokens=True)
         for record, loss, tokens, decoded in zip(
@@ -662,11 +1059,17 @@ def evaluate_textual_model(
         ):
             prediction = decoded.strip()
             reference = record["text_description"].strip()
+            screenshot = Path("screenshots") / f"{len(records):04d}.png"
+            (output_dir / screenshot.parent).mkdir(parents=True, exist_ok=True)
+            shutil.copy2(
+                config.data.image_root / record["current_screenshot"], output_dir / screenshot
+            )
             records.append(
                 {
                     "sample_id": record["sample_id"],
                     "trajectory_id": record["trajectory_id"],
                     "step_id": record["step_id"],
+                    "screenshot": screenshot.as_posix(),
                     "action": record["action"],
                     "gui_description": record["gui_description"],
                     "reference": reference,
@@ -685,17 +1088,15 @@ def evaluate_textual_model(
         logger.info("Evaluated %d of %d samples", len(records), subset.height)
     output_dir.mkdir(parents=True, exist_ok=True)
     pl.DataFrame(records).write_ndjson(output_dir / "predictions.jsonl")
-    summary = {
-        "adapter": str(adapter_dir) if adapter_dir is not None else None,
-        "base_model": {"model_id": config.model.model_id, "revision": config.model.revision},
-        "split": split,
-        "selection": counts,
-        "metrics": aggregate_metrics(
+    metrics = {
+        "samples": len(records),
+        "nonempty_predictions": sum(bool(record["prediction"]) for record in records),
+        **aggregate_metrics(
             [{key: record[key] for key in EVALUATION_METRICS} for record in records]
         ),
     }
-    write_json(output_dir / "summary.json", summary)
-    return summary
+    write_json(output_dir / "summary.json", metrics)
+    return metrics
 
 
 def merge_textual_adapter(
