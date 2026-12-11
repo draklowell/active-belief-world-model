@@ -3,7 +3,9 @@ You are an AI assistant tasked with selecting the best next action in a desktop 
 The task instruction is:
 {{ instruction }}
 
-{% if has_history %}The previous steps are provided as images. Each previous screenshot is followed by the action that was executed on it. This input is empty at the first step of a task.
+{% if belief %}{% include "belief/policy_belief.j2" %}
+
+{% endif %}{% if has_history %}The previous steps are provided as images. Each previous screenshot is followed by the action that was executed on it. This input is empty at the first step of a task.
 
 The current screenshot is provided as an image after the previous steps.
 {% else %}The current screenshot is provided as an image.

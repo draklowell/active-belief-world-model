@@ -31,6 +31,8 @@ DEFAULT_SETTINGS = {
     "VLM_GPU_MEMORY_UTILIZATION": "0.9",
     "VLM_ENFORCE_EAGER": "true",
     "VLM_CUDA_VISIBLE_DEVICES": "",
+    "VLM_LORA_MODULES": "",
+    "VLM_MAX_LORA_RANK": "16",
     "VLM_EXTRA_ARGS": "",
     "DIFFUSION_MODEL": "black-forest-labs/FLUX.2-klein-4B",
     "DIFFUSION_SERVED_MODEL_NAME": "flux2-klein",
@@ -85,6 +87,10 @@ def read_settings(models: list[str], gpu_count: int) -> dict[str, str]:
 def build_vlm_command(settings: dict[str, str]) -> list[str]:
     """Build the `vllm serve` command for the VLM.
 
+    When `VLM_LORA_MODULES` lists `name=path` adapters, LoRA is enabled and each adapter is
+    served under its name next to the base model, so clients select it by the request `model`.
+    A path that is not local is downloaded by vLLM as a Hugging Face repository.
+
     Args:
         settings: Server settings from `read_settings`.
 
@@ -92,6 +98,14 @@ def build_vlm_command(settings: dict[str, str]) -> list[str]:
         Command arguments for the VLM server process.
     """
     api_key = settings["API_KEY"]
+    lora_modules = shlex.split(settings["VLM_LORA_MODULES"])
+    lora_args = [
+        "--enable-lora",
+        "--max-lora-rank",
+        settings["VLM_MAX_LORA_RANK"],
+        "--lora-modules",
+        *lora_modules,
+    ]
     return [
         "vllm",
         "serve",
@@ -109,6 +123,7 @@ def build_vlm_command(settings: dict[str, str]) -> list[str]:
         "--gpu-memory-utilization",
         settings["VLM_GPU_MEMORY_UTILIZATION"],
         *(["--enforce-eager"] if settings["VLM_ENFORCE_EAGER"].lower() == "true" else []),
+        *(lora_args if lora_modules else []),
         *(["--api-key", api_key] if api_key else []),
         *shlex.split(settings["VLM_EXTRA_ARGS"]),
     ]

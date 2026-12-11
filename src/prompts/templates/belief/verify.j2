@@ -1,0 +1,33 @@
+You are verifying the predicted outcome of a GUI action on a desktop. The first attached image is the screenshot on which the action was executed, and the second is the screenshot taken after it.
+
+Executed action:
+```json
+{{ action | tojson }}
+```
+
+Action description:
+{{ action_description }}
+
+Predicted outcome, written by a world model before the action was executed:
+{{ predicted_transition }}
+
+Compare the predicted outcome with the actual change between the two screenshots, and classify each predicted or observed change into exactly one list:
+- "confirmed_changes": predicted changes that the second screenshot shows.
+- "contradicted_changes": predicted changes that the second screenshot contradicts.
+- "unobservable_changes": predicted changes that a screenshot cannot show, such as clipboard contents or whether a file was written. A missing visible change does not mean that the action failed.
+- "unexpected_changes": visible changes that were not predicted, such as an error dialog.
+
+Set "outcome" to "confirmed" when nothing was contradicted, "partially_confirmed" when some predicted changes were contradicted but the main effect of the action happened, and "contradicted" when the main effect of the action did not happen. Describe each change in one short sentence. Ignore differences in rendering details that do not change the state of the GUI.
+
+Example:
+```json
+{% raw %}{
+  "outcome": "confirmed",
+  "confirmed_changes": ["Cells A1:C10 remain selected"],
+  "contradicted_changes": [],
+  "unobservable_changes": ["The clipboard contains the selected cells"],
+  "unexpected_changes": []
+}{% endraw %}
+```
+
+Your response MUST be a valid JSON object with exactly these five keys and no text outside the JSON structure.

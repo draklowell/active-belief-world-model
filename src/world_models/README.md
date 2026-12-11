@@ -62,6 +62,12 @@ description is not a screenshot caption. Keep the complete structured action
 representation, including targeting arguments. Blank textual inputs fail; CUWM
 does not fabricate missing context.
 
+CUWM keeps no state between calls. `generate_text_desc` and `predict` accept an optional
+`belief` keyword, the rendered belief of the [belief tracker](../belief/README.md), which
+the `cuwm-qwen3vl` transition prompt adds as hidden-state context. The image-editing prompt
+never sees it. The paper prompt set has no belief input and raises `ValueError` when given
+one, so a belief is never silently dropped. With `belief=None` the prompts are unchanged.
+
 The module functions `render_transition_prompt` and `render_image_edit_prompt` render
 the exact prompts these methods submit. The
 [LoRA training package](../training/README.md) uses them, so fine-tuned models see the
@@ -263,6 +269,17 @@ with `StableDiffusionImageModel`. It accepts `max_size`, `padding_multiple`,
 explicit zeros included; omitted controls keep the model defaults. vLLM-Omni may
 silently ignore fields that a pipeline does not support. The `model` value must
 match the server's served model name.
+
+`lora_path` requests a PEFT LoRA adapter with every edit as the `lora` form field, a JSON
+object with `name`, `path`, and the optional `lora_scale` as `scale`. The path is a directory
+on the server or a Hugging Face repository, which the server downloads. vLLM-Omni 0.30
+deactivates all adapters for a request without `lora`, so the adapter is named per request
+instead of at server startup. `config/cuwm-vllm-omni-lora.toml` sets a placeholder
+`lora_path` for FLUX.2-klein-4B and requests the Qwen3-VL text adapter by its served name
+`qwen3-vl-cuwm`; see the [belief README](../belief/README.md#raw-models-and-lora-adapters).
+
+For the belief tracker, `OpenAITextModel.generate_from_images(screenshots, prompt, *, system_prompt)` attaches several screenshots in order before the prompt; `generate` is the
+single-screenshot case.
 
 ### Deployment
 

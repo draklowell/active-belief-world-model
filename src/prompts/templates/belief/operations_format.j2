@@ -1,0 +1,33 @@
+Return the changes to the belief as a JSON object with one key, "operations", whose value is a list of operations:
+- "upsert" adds a claim, or replaces the claim with the same entity and attribute. It requires "entity", "attribute", "value", "certainty", and "evidence" with "source" and "description".
+- "invalidate" marks a claim as no longer known, for example when a document was edited after it was saved. It requires "entity" and "attribute", and may include "evidence". The claim keeps its entity and attribute, its value becomes null, and its certainty becomes "unknown".
+
+Example:
+```json
+{% raw %}{
+  "operations": [
+    {
+      "op": "upsert",
+      "entity": "clipboard",
+      "attribute": "contents",
+      "value": "Cells A1:C10 from report.ods",
+      "certainty": "likely",
+      "evidence": {
+        "source": "executed_action",
+        "description": "Ctrl+C with cells A1:C10 selected"
+      }
+    },
+    {
+      "op": "invalidate",
+      "entity": "document:report.odt",
+      "attribute": "saved",
+      "evidence": {
+        "source": "observation",
+        "description": "The document was edited after it was saved"
+      }
+    }
+  ]
+}{% endraw %}
+```
+
+Return an empty "operations" list when the belief needs no change. Your response MUST be a valid JSON object with no text outside the JSON structure.

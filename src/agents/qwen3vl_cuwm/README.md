@@ -219,16 +219,18 @@ Changes to the action selection prompt:
 [`config/agent-qwen3vl-cuwm.toml`](../../../config/agent-qwen3vl-cuwm.toml)
 contains the agent options. Omitted keys use the defaults below.
 
-| Key               | Default              | Meaning                                                          |
-| ----------------- | -------------------- | ---------------------------------------------------------------- |
-| `model`           | `"qwen3-vl"`         | Served Qwen3-VL identifier for generation and selection          |
-| `max_tokens`      | `32768`              | Maximum generated tokens per policy request                      |
-| `temperature`     | `0.0`                | Policy sampling temperature                                      |
-| `top_p`           | `0.9`                | Policy nucleus sampling mass                                     |
-| `history_n`       | `4`                  | `K`, previous screenshot and action pairs; `0` disables history  |
-| `coordinate_type` | `"relative"`         | `relative` 1000x1000 grid or `absolute` processed pixels         |
-| `num_options`     | `5`                  | `N`, candidates requested per step                               |
-| `cuwm_config`     | `"config/cuwm.toml"` | CUWM TOML configuration; its `prompt_set` becomes `cuwm-qwen3vl` |
+| Key               | Default                     | Meaning                                                            |
+| ----------------- | --------------------------- | ------------------------------------------------------------------ |
+| `model`           | `"qwen3-vl"`                | Served Qwen3-VL identifier for generation and selection            |
+| `max_tokens`      | `32768`                     | Maximum generated tokens per policy request                        |
+| `temperature`     | `0.0`                       | Policy sampling temperature                                        |
+| `top_p`           | `0.9`                       | Policy nucleus sampling mass                                       |
+| `history_n`       | `4`                         | `K`, previous screenshot and action pairs; `0` disables history    |
+| `coordinate_type` | `"relative"`                | `relative` 1000x1000 grid or `absolute` processed pixels           |
+| `num_options`     | `5`                         | `N`, candidates requested per step                                 |
+| `cuwm_config`     | `"config/cuwm.toml"`        | CUWM TOML configuration; its `prompt_set` becomes `cuwm-qwen3vl`   |
+| `belief_config`   | omitted                     | Belief tracker TOML configuration; omit to act without a belief    |
+| `belief_targets`  | `["policy", "world_model"]` | Components conditioned on the belief; `[]` tracks without using it |
 
 The policy client reads `OPENAI_BASE_URL` and `OPENAI_API_KEY`. The shipped agent
 configuration sets `cuwm_config = "config/cuwm-vllm-omni.toml"`, whose textual stage uses
@@ -245,6 +247,19 @@ uv run python scripts/benchmark.py \
   --agent-config config/agent-qwen3vl-cuwm.toml \
   --tasks evaluation_examples/small.json
 ```
+
+### Active belief
+
+With `belief_config`, each step first initializes or updates a belief about state that the
+screenshot does not show, from the previously executed action and the current screenshot,
+and passes it to the generation and selection prompts and to every CUWM textual prediction.
+Candidate simulations never change the belief. Without `belief_config` the prompts and
+requests are unchanged. The [belief README](../../belief/README.md) describes the modes,
+the LoRA setup, and the ablations.
+[`config/agent-qwen3vl-belief.toml`](../../../config/agent-qwen3vl-belief.toml) uses the raw
+models and
+[`config/agent-qwen3vl-belief-lora.toml`](../../../config/agent-qwen3vl-belief-lora.toml)
+the LoRA adapters.
 
 ## Differences from the CUWM paper
 

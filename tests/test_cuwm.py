@@ -822,3 +822,118 @@ def test_build_cuwm_rejects_an_unknown_image_backend(monkeypatch: pytest.MonkeyP
     }
     with pytest.raises(ValueError, match="Unsupported CUWM visual backend: 'mage_flow'"):
         build_cuwm(settings)
+
+
+def test_text_model_attaches_several_screenshots_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send every screenshot before the prompt, in the order the prompt refers to them."""
+    sizes: list[tuple[int, int]] = []
+
+    def send_response(
+        client: httpx2.Client, request: httpx2.Request, **options: object
+    ) -> httpx2.Response:
+        content = json.loads(request.read())["messages"][1]["content"]
+        assert [part["type"] for part in content] == ["image_url", "image_url", "text"]
+        assert content[2] == {"type": "text", "text": "Compare"}
+        for part in content[:2]:
+            image_bytes = base64.b64decode(part["image_url"]["url"].split(",", 1)[1])
+            with Image.open(BytesIO(image_bytes)) as image:
+                sizes.append(image.size)
+        return httpx2.Response(
+            200,
+            request=request,
+            json={
+                "id": "text-response",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "text-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "Verified"},
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setenv("CUWM_TEST_API_KEY", "test-key")
+    monkeypatch.setattr(httpx2.Client, "send", send_response)
+    model = OpenAITextModel(
+        model="text-model", base_url="https://text.test/v1", api_key_env="CUWM_TEST_API_KEY"
+    )
+    before, after = encode_png((31, 17), "blue"), encode_png((8, 4), "red")
+    assert model.generate_from_images([before, after], "Compare", system_prompt="") == "Verified"
+    assert sizes == [(31, 17), (8, 4)]
+
+
+def test_desktop_prompt_set_conditions_only_the_textual_stage_on_a_belief() -> None:
+    """Add the belief to the transition prompt and leave the image-editing prompt unchanged."""
+    text_model = Mock()
+    text_model.generate.return_value = "The table is pasted."
+    image_model = Mock()
+    image_model.generate.return_value = b"predicted screenshot"
+    cuwm = CUWM(text_model=text_model, image_model=image_model, prompt_set="cuwm-qwen3vl")
+    belief = '[{"entity": "clipboard", "attribute": "contents", "value": "Cells A1:C10"}]'
+    cuwm.predict(b"screenshot", CANDIDATE_ACTION, gui_description="Paste.", belief=belief)
+    transition_prompt = text_model.generate.call_args.args[1]
+    assert f"Belief About Environment State:\n{belief}\n" in transition_prompt
+    assert image_model.generate.call_args.args[1] == render(
+        "cuwm/image_preservation.j2", text_description="The table is pasted."
+    )
+
+
+def test_paper_prompt_set_rejects_a_belief() -> None:
+    """Fail instead of silently dropping a belief that the paper prompts cannot express."""
+    text_model = Mock()
+    cuwm = CUWM(text_model=text_model, image_model=Mock())
+    with pytest.raises(ValueError, match="belief"):
+        cuwm.predict(
+            b"screenshot",
+            CANDIDATE_ACTION,
+            gui_description=GUI_DESCRIPTION,
+            app_name="Microsoft Excel",
+            belief="[]",
+        )
+    text_model.generate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "lora_scale, expected_lora",
+    [
+        (None, {"name": "org/adapter", "path": "org/adapter"}),
+        (0.5, {"name": "org/adapter", "path": "org/adapter", "scale": 0.5}),
+    ],
+)
+def test_vllm_omni_requests_the_configured_lora_adapter(
+    monkeypatch: pytest.MonkeyPatch, lora_scale: float | None, expected_lora: dict
+) -> None:
+    """Name the adapter in every edit, because vLLM-Omni deactivates adapters otherwise."""
+    monkeypatch.setenv("CUWM_TEST_API_KEY", "test-key")
+    model = VLLMOmniImageModel(
+        model="flux2-klein",
+        base_url="https://image.test/v1",
+        api_key_env="CUWM_TEST_API_KEY",
+        seed=2026,
+        lora_path="org/adapter",
+        lora_scale=lora_scale,
+    )
+    prompt, fields = model.build_edit_request("Edit")
+    assert prompt == "Edit"
+    assert fields["seed"] == 2026
+    assert json.loads(str(fields["lora"])) == expected_lora
+
+
+def test_build_cuwm_loads_the_lora_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Request the text adapter by its served name and the image adapter per edit."""
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://text.test/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("IMAGE_BASE_URL", "https://image.test/v1")
+    monkeypatch.setenv("IMAGE_API_KEY", "test-key")
+    path = Path(__file__).parent.parent / "config" / "cuwm-vllm-omni-lora.toml"
+    cuwm = build_cuwm(load_cuwm_config(path))
+    assert isinstance(cuwm._text_model, OpenAITextModel)
+    assert cuwm._text_model.model == "qwen3-vl-cuwm"
+    assert isinstance(cuwm._image_model, VLLMOmniImageModel)
+    assert cuwm._image_model.model == "flux2-klein"
+    _, fields = cuwm._image_model.build_edit_request("Edit")
+    assert json.loads(str(fields["lora"]))["path"] == "PLACEHOLDER/flux2-klein-4b-cuwm-lora"

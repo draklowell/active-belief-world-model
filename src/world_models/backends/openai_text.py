@@ -4,7 +4,7 @@ from io import BytesIO
 
 from decouple import config
 from openai import OpenAI
-from openai.types.chat import ChatCompletionMessageParam
+from openai.types.chat import ChatCompletionContentPartParam, ChatCompletionMessageParam
 from PIL import Image
 
 from endpoint_retry import retry_unavailable_endpoint
@@ -43,7 +43,6 @@ class OpenAITextModel:
             timeout=timeout,
         )
 
-    @retry_unavailable_endpoint
     def generate(self, screenshot: bytes, prompt: str, *, system_prompt: str) -> str:
         """Request text using the supplied prompts and full-resolution screenshot.
 
@@ -55,25 +54,39 @@ class OpenAITextModel:
         Returns:
             Nonempty generated text.
         """
-        with Image.open(BytesIO(screenshot)) as image:
-            buffer = BytesIO()
-            image.save(buffer, format="PNG")
-        encoded_image = base64.b64encode(buffer.getvalue()).decode("ascii")
+        return self.generate_from_images([screenshot], prompt, system_prompt=system_prompt)
+
+    @retry_unavailable_endpoint
+    def generate_from_images(
+        self, screenshots: list[bytes], prompt: str, *, system_prompt: str
+    ) -> str:
+        """Request text using the supplied prompts and full-resolution screenshots in order.
+
+        Args:
+            screenshots: Encoded images attached before the prompt, in the order the prompt
+                refers to them.
+            prompt: User instruction supplied by the caller.
+            system_prompt: Domain instructions supplied by the caller.
+
+        Returns:
+            Nonempty generated text.
+        """
+        content: list[ChatCompletionContentPartParam] = []
+        for screenshot in screenshots:
+            with Image.open(BytesIO(screenshot)) as image:
+                buffer = BytesIO()
+                image.save(buffer, format="PNG")
+            encoded_image = base64.b64encode(buffer.getvalue()).decode("ascii")
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{encoded_image}"},
+                }
+            )
+        content.append({"type": "text", "text": prompt})
         messages: list[ChatCompletionMessageParam] = [
             {"role": "system", "content": system_prompt},
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/png;base64,{encoded_image}"},
-                    },
-                    {
-                        "type": "text",
-                        "text": prompt,
-                    },
-                ],
-            },
+            {"role": "user", "content": content},
         ]
         logger.info("Requesting text from %s", self.model)
         with span(

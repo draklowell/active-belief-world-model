@@ -84,6 +84,15 @@ variable and its default. Both tables require `model`. Omit `gpu_memory_utilizat
 `tensor_parallel_size`, and the device options to use the automatic [GPU layout](#gpu-layout).
 `extra_args` lists additional `vllm serve` arguments, such as `["--enable-cpu-offload"]`.
 
+`vlm.lora_modules` lists `name=path` LoRA adapters that the VLM serves by name next to the
+base model, with `vlm.max_lora_rank` (default 16) as the highest adapter rank. Launch with
+`--config config/inference-server-lora.toml` to serve the CUWM text adapter as
+`qwen3-vl-cuwm` for `config/agent-qwen3vl-belief-lora.toml`; its adapter path is a
+placeholder until an adapter for Qwen3-VL-8B is trained. The diffusion server needs no LoRA
+option, because the image client names its adapter in each request. Vast.ai splits
+environment values on whitespace, so it accepts only one LoRA module. The
+[belief README](../belief/README.md#raw-models-and-lora-adapters) describes both setups.
+
 | Table      | Key                | Default                                                                | Purpose                                            |
 | ---------- | ------------------ | ---------------------------------------------------------------------- | -------------------------------------------------- |
 | `[kaggle]` | `accelerator`      | `NvidiaTeslaT4`                                                        | Kaggle machine shape (two T4 GPUs)                 |
