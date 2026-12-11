@@ -132,6 +132,7 @@ def describe_run(
             "manifest_fingerprint": dataset_metadata["manifest_fingerprint"],
             "splits_fingerprint": dataset_metadata["splits_fingerprint"],
         }
+        | ({"version": config.data.dataset_version} if config.data.dataset_version else {})
         | {
             split: {"fingerprint": fingerprint_frame(samples), "counts": counts}
             for split, (samples, counts) in selections.items()

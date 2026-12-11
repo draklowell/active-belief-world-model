@@ -219,12 +219,14 @@ class DataSettings(ConfigTable):
         image_root: Directory against which relative screenshot paths are resolved.
         train_quality: Label-quality criteria for training samples.
         eval_quality: Label-quality criteria for validation and test samples.
+        dataset_version: Version recorded by the staged training archive.
     """
 
     dataset_dir: Path
     image_root: Path
     train_quality: QualityFilter = QualityFilter()
     eval_quality: QualityFilter = QualityFilter()
+    dataset_version: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class LoraSettings(ConfigTable):

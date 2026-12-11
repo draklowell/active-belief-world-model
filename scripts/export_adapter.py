@@ -29,11 +29,20 @@ def main() -> None:
     handoff.add_argument("--output-dir", type=Path, required=True)
     handoff.add_argument("--serving-root", type=Path, required=True)
     handoff.add_argument("--final", action="store_true", help="Select final adapters for serving.")
+    merge = stages.add_parser("merge-textual", help="Write an optional merged Qwen3-VL model.")
+    merge.add_argument("--config", type=Path, default=Path("config/training/textual.toml"))
+    merge.add_argument("--adapter", type=Path, required=True)
+    merge.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     if args.stage == "handoff":
         prepare_handoff(
             args.textual, args.visual, args.output_dir, args.serving_root, not args.final
         )
+    elif args.stage == "merge-textual":
+        from training.config import load_textual_config
+        from training.textual import merge_textual_adapter
+
+        merge_textual_adapter(load_textual_config(args.config), args.adapter, args.output_dir)
     else:
         export_stage(args.run_dir, args.output_dir, args.stage)
     logger.info("Wrote inference artifacts to %s", args.output_dir)

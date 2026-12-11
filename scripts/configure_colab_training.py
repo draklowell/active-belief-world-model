@@ -7,6 +7,7 @@ from pathlib import Path
 import tomli_w
 
 from training.config import TextualTrainingConfig, VisualTrainingConfig
+from training.data_archive import BUNDLE_FILE, read_bundle
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,8 @@ def main() -> None:
     variant = "text" if args.stage == "textual" else "edit"
     data["data"]["dataset_dir"] = str(args.dataset / "data/processed" / f"cuwm_export_{variant}")
     data["data"]["image_root"] = str(args.dataset / "data/raw/cuwm")
+    with (args.dataset / BUNDLE_FILE).open("rb") as bundle:
+        data["data"]["dataset_version"] = read_bundle(bundle)["version"]
     data["output"].update(
         output_dir=str(args.runs),
         persistent_dir=str(args.persistent),

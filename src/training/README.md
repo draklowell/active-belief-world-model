@@ -384,6 +384,16 @@ uv run python scripts/smoke_cuwm_inference.py --config handoff/cuwm.toml \
 This check saves one fixed validation transition and its generated image.
 The original server, CUWM and agent configs select the frozen baseline.
 
+If the textual runtime rejects direct LoRA loading, export a separate merged
+Qwen3-VL copy and serve it on a dedicated endpoint so the policy still uses
+the original checkpoint. The merge needs host memory and disk for the full
+backbone.
+
+```bash
+cuwm scripts/export_adapter.py merge-textual --config /content/cuwm-textual.toml \
+  --adapter "$drive/handoff/textual/best_adapter" --output-dir /content/cuwm-merged
+```
+
 ## Verification status
 
 The full dataset and archive round trip were verified on CPU. CPU tests cover
