@@ -120,7 +120,10 @@ def test_probe_has_an_independent_name_and_bounded_schedule(tmp_path: Path) -> N
 
     original = load_textual_config(CONFIG)
     smoke = build_textual_probe_config(original, "smoke")
-    args = build_training_arguments(smoke, tmp_path)
+    cpu_probe = smoke.model_copy(
+        update={"runtime": smoke.runtime.model_copy(update={"precision": "fp32"})}
+    )
+    args = build_training_arguments(cpu_probe, tmp_path)
     assert smoke.output.run_name == f"{original.output.run_name}-smoke"
     assert smoke.optimization.max_steps == 4
     assert smoke.optimization.gradient_accumulation_steps == 1
