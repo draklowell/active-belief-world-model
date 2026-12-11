@@ -135,7 +135,9 @@ Supported actions:
 {{ actions | tojson }}
 ```
 
-{% if has_history %}The previous steps and the current screenshot are provided as images.{% else %}The current screenshot is provided as an image.{% endif %}
+{% if belief %}{% include "belief/policy_belief.j2" %}
+
+{% endif %}{% if has_history %}The previous steps and the current screenshot are provided as images.{% else %}The current screenshot is provided as an image.{% endif %}
 
 Please analyze the current state {% if has_history %}using both visual information and the previous steps to generate{% else %}using the visual information to generate{% endif %} {{ num_options }} ALTERNATIVE candidates for the SINGLE next action that could be taken to move toward completing the task instruction. Remember: only one option will be executed, every option must start from the current screenshot.
 

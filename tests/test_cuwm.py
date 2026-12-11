@@ -864,3 +864,34 @@ def test_text_model_attaches_several_screenshots_in_order(monkeypatch: pytest.Mo
     before, after = encode_png((31, 17), "blue"), encode_png((8, 4), "red")
     assert model.generate_from_images([before, after], "Compare", system_prompt="") == "Verified"
     assert sizes == [(31, 17), (8, 4)]
+
+
+def test_desktop_prompt_set_conditions_only_the_textual_stage_on_a_belief() -> None:
+    """Add the belief to the transition prompt and leave the image-editing prompt unchanged."""
+    text_model = Mock()
+    text_model.generate.return_value = "The table is pasted."
+    image_model = Mock()
+    image_model.generate.return_value = b"predicted screenshot"
+    cuwm = CUWM(text_model=text_model, image_model=image_model, prompt_set="cuwm-qwen3vl")
+    belief = '[{"entity": "clipboard", "attribute": "contents", "value": "Cells A1:C10"}]'
+    cuwm.predict(b"screenshot", CANDIDATE_ACTION, gui_description="Paste.", belief=belief)
+    transition_prompt = text_model.generate.call_args.args[1]
+    assert f"Belief About Environment State:\n{belief}\n" in transition_prompt
+    assert image_model.generate.call_args.args[1] == render(
+        "cuwm/image_preservation.j2", text_description="The table is pasted."
+    )
+
+
+def test_paper_prompt_set_rejects_a_belief() -> None:
+    """Fail instead of silently dropping a belief that the paper prompts cannot express."""
+    text_model = Mock()
+    cuwm = CUWM(text_model=text_model, image_model=Mock())
+    with pytest.raises(ValueError, match="belief"):
+        cuwm.predict(
+            b"screenshot",
+            CANDIDATE_ACTION,
+            gui_description=GUI_DESCRIPTION,
+            app_name="Microsoft Excel",
+            belief="[]",
+        )
+    text_model.generate.assert_not_called()

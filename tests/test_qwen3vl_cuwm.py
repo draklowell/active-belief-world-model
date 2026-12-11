@@ -1,7 +1,9 @@
 import base64
 import json
 import re
+import tomllib
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -13,8 +15,10 @@ from agents import qwen3vl_cuwm
 from agents.base import Agent
 from agents.qwen3vl_common import build_computer_use_tool
 from agents.qwen3vl_cuwm import Qwen3VLCUWMAgent, build_option_schema
+from belief.tracker import BeliefTracker
 from prompts import render
 from world_models import CUWM
+from world_models.backends.openai_text import OpenAITextModel
 
 CANDIDATES = [
     {
@@ -145,8 +149,9 @@ PROMPT_CONTEXTS = {
         "instruction": "<g>",
         "actions": {"type": "function"},
         "num_options": 2,
+        "belief": None,
     },
-    "action_selection": {"instruction": "<g>", "num_options": 2},
+    "action_selection": {"instruction": "<g>", "num_options": 2, "belief": None},
 }
 
 
@@ -204,6 +209,7 @@ def test_inserted_text_is_not_interpreted_as_a_template() -> None:
         has_history=True,
         instruction=instruction,
         num_options=3,
+        belief=None,
     )
     assert f"The task instruction is:\n{instruction}\n" in prompt
     tool_call = {"name": "type", "arguments": {"text": "{{ x }} {% raw %} Don't <b>&"}}
@@ -596,3 +602,299 @@ def test_absolute_coordinates_are_bounded_by_the_processed_screenshot(
         "Click at 991."
     ]
     assert actions == [f"pyautogui.click({int(991 * 1000 / 992)}, {int(10 * 1000 / 992)})"]
+
+
+INITIAL_OPERATIONS = {
+    "operations": [
+        {
+            "op": "upsert",
+            "entity": "desktop",
+            "attribute": "active_application",
+            "value": "Google Chrome",
+            "certainty": "certain",
+            "evidence": {"source": "observation", "description": "Chrome window is visible"},
+        }
+    ]
+}
+VERIFICATION = {
+    "outcome": "confirmed",
+    "confirmed_changes": ["Chrome opened"],
+    "contradicted_changes": [],
+    "unobservable_changes": [],
+    "unexpected_changes": [],
+}
+
+
+class BeliefTextModel:
+    """Multimodal text substitute for the belief tracker returning queued responses."""
+
+    def __init__(self, responses: list[str]) -> None:
+        self.responses = responses
+        self.requests: list[tuple[list[bytes], str]] = []
+
+    def generate_from_images(
+        self, screenshots: list[bytes], prompt: str, *, system_prompt: str
+    ) -> str:
+        """Record the screenshots and prompt and return the next queued response."""
+        self.requests.append((screenshots, prompt))
+        return self.responses.pop(0)
+
+
+@pytest.fixture
+def belief_targets() -> list[str]:
+    """Condition both the policy and the world model on the belief."""
+    return ["policy", "world_model"]
+
+
+@pytest.fixture
+def belief_text_model() -> BeliefTextModel:
+    """Answer the initialization, verification, and update requests of two steps."""
+    return BeliefTextModel(
+        [json.dumps(INITIAL_OPERATIONS), json.dumps(VERIFICATION), '{"operations": []}']
+    )
+
+
+@pytest.fixture
+def belief_agent(
+    monkeypatch: pytest.MonkeyPatch,
+    world_model_backends: tuple[TextModel, ImageModel],
+    belief_text_model: BeliefTextModel,
+    belief_targets: list[str],
+) -> Qwen3VLCUWMAgent:
+    """Build an EVU belief agent with recording world-model and belief backends."""
+    text_model, image_model = world_model_backends
+    loaded_belief_paths: list[str] = []
+
+    def load_belief_settings(path: str) -> dict:
+        """Record the belief configuration path."""
+        loaded_belief_paths.append(path)
+        return {"mode": "evu", "model": "qwen3-vl"}
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://text.test/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "text-key")
+    monkeypatch.setattr(qwen3vl_cuwm, "load_cuwm_config", lambda path: {})
+    monkeypatch.setattr(
+        qwen3vl_cuwm,
+        "build_cuwm",
+        lambda settings: CUWM(text_model, image_model, prompt_set=settings["prompt_set"]),
+    )
+    monkeypatch.setattr(qwen3vl_cuwm, "load_belief_config", load_belief_settings)
+    monkeypatch.setattr(
+        qwen3vl_cuwm,
+        "build_belief_tracker",
+        lambda settings: BeliefTracker(belief_text_model, settings["mode"]),
+    )
+    built_agent = Qwen3VLCUWMAgent(
+        {
+            "num_options": 2,
+            "history_n": 1,
+            "belief_config": "config/belief.toml",
+            "belief_targets": belief_targets,
+        }
+    )
+    assert loaded_belief_paths == ["config/belief.toml"]
+    return built_agent
+
+
+def policy_prompts(mock_create: MagicMock) -> list[str]:
+    """Return the system prompts of every recorded policy request."""
+    return [call.kwargs["messages"][0]["content"][0]["text"] for call in mock_create.call_args_list]
+
+
+def run_step(agent: Qwen3VLCUWMAgent, observation: dict, selection: int) -> MagicMock:
+    """Run one predict step selecting the given one-based candidate, returning the mock."""
+    responses = [
+        completion(json.dumps(CANDIDATES)),
+        completion(json.dumps({"action_idx": selection})),
+    ]
+    with patch.object(
+        agent._client.chat.completions, "create", side_effect=responses
+    ) as mock_create:
+        agent.predict("Open example.com", observation)
+    return mock_create
+
+
+def test_agent_without_belief_configuration_tracks_no_belief(
+    agent: Qwen3VLCUWMAgent, observation: dict
+) -> None:
+    """Keep the existing agent behavior when no belief configuration is given."""
+    responses = [completion(json.dumps(CANDIDATES)), completion('{"action_idx": 1}')]
+    with patch.object(agent._client.chat.completions, "create", side_effect=responses):
+        response, _ = agent.predict("Open example.com", observation)
+    assert set(json.loads(response)) == {"candidates", "selection"}
+    assert agent.belief is None
+    assert agent.pending_transition is None
+
+
+def test_belief_is_initialized_and_conditions_policy_and_world_model(
+    belief_agent: Qwen3VLCUWMAgent,
+    belief_text_model: BeliefTextModel,
+    world_model_backends: tuple[TextModel, ImageModel],
+    observation: dict,
+) -> None:
+    """Initialize from the first screenshot and pass the same belief to every component."""
+    text_model, _ = world_model_backends
+    responses = [completion(json.dumps(CANDIDATES)), completion('{"action_idx": 1}')]
+    with patch.object(
+        belief_agent._client.chat.completions, "create", side_effect=responses
+    ) as mock_create:
+        response, _ = belief_agent.predict("Open example.com", observation)
+
+    [(screenshots, prompt)] = belief_text_model.requests
+    assert screenshots == [text_model.screenshots[0]]
+    assert "Task instruction:\nOpen example.com" in prompt
+    assert belief_agent.belief is not None
+    assert belief_agent._belief_tracker is not None
+    rendered = belief_agent._belief_tracker.render_belief(belief_agent.belief)
+    assert '"Google Chrome"' in rendered
+    assert all("Belief about the environment state" in text for text in policy_prompts(mock_create))
+    assert all(rendered in text for text in policy_prompts(mock_create))
+    assert len(text_model.prompts) == 2
+    assert all(f"Belief About Environment State:\n{rendered}\n" in p for p in text_model.prompts)
+    trace = json.loads(response)
+    assert trace["belief"]["claims"][0]["value"] == "Google Chrome"
+    assert trace["belief_update"] == {"initialize_response": json.dumps(INITIAL_OPERATIONS)}
+
+
+def test_executed_action_and_its_prediction_update_the_belief_at_the_next_step(
+    belief_agent: Qwen3VLCUWMAgent,
+    belief_text_model: BeliefTextModel,
+    world_model_backends: tuple[TextModel, ImageModel],
+    observation: dict,
+) -> None:
+    """Verify the selected candidate's prediction against the next screenshot, then update."""
+    text_model, _ = world_model_backends
+    run_step(belief_agent, observation, selection=2)
+    pending = belief_agent.pending_transition
+    assert pending is not None
+    assert pending.step == 1
+    assert pending.tool_call == CANDIDATES[1]["tool_call"]
+    assert pending.action == CANDIDATES[1]["action"]
+    assert pending.predicted_transition == "Transition 2"
+    assert pending.screenshot == text_model.screenshots[0]
+
+    next_observation = {"screenshot": encode_png((1000, 1000), "black")}
+    run_step(belief_agent, next_observation, selection=1)
+    (_, _), (verify_images, verify_prompt), (update_images, update_prompt) = (
+        belief_text_model.requests
+    )
+    assert verify_images == update_images == [text_model.screenshots[0], text_model.screenshots[2]]
+    assert "Transition 2" in verify_prompt
+    assert '"name": "terminate"' in verify_prompt
+    assert json.dumps(VERIFICATION) in update_prompt
+    assert belief_agent.belief is not None
+    assert belief_agent.belief.step == 1
+    assert belief_agent.pending_transition is not None
+    assert belief_agent.pending_transition.step == 2
+
+
+def test_candidates_are_simulated_without_changing_the_belief(
+    belief_agent: Qwen3VLCUWMAgent,
+    belief_text_model: BeliefTextModel,
+    observation: dict,
+) -> None:
+    """Make no belief requests between initialization and the next real observation."""
+    run_step(belief_agent, observation, selection=1)
+    belief = belief_agent.belief
+    assert len(belief_text_model.requests) == 1
+    assert belief_agent.belief is belief
+
+
+@pytest.mark.parametrize(
+    "belief_targets, has_policy_belief, has_world_model_belief",
+    [(["world_model"], False, True), (["policy"], True, False), ([], False, False)],
+)
+def test_belief_targets_select_the_conditioned_components(
+    belief_agent: Qwen3VLCUWMAgent,
+    world_model_backends: tuple[TextModel, ImageModel],
+    observation: dict,
+    has_policy_belief: bool,
+    has_world_model_belief: bool,
+) -> None:
+    """Condition only the configured components, as in the factorial belief ablation."""
+    text_model, _ = world_model_backends
+    mock_create = run_step(belief_agent, observation, selection=1)
+    assert all(
+        ("Belief about the environment state" in text) is has_policy_belief
+        for text in policy_prompts(mock_create)
+    )
+    assert all(
+        ("Belief About Environment State" in prompt) is has_world_model_belief
+        for prompt in text_model.prompts
+    )
+    assert belief_agent.belief is not None
+
+
+@pytest.mark.parametrize("selection_response", ["not json", '{"action_idx": 3}'])
+def test_unexecuted_step_leaves_no_transition_to_update_from(
+    belief_agent: Qwen3VLCUWMAgent,
+    belief_text_model: BeliefTextModel,
+    observation: dict,
+    selection_response: str,
+) -> None:
+    """Keep the belief when no action was executed, so no update follows."""
+    responses = [completion(json.dumps(CANDIDATES)), completion(selection_response)]
+    with patch.object(belief_agent._client.chat.completions, "create", side_effect=responses):
+        _, actions = belief_agent.predict("Open example.com", observation)
+    assert actions == []
+    assert belief_agent.pending_transition is None
+    belief = belief_agent.belief
+    run_step(belief_agent, observation, selection=1)
+    assert len(belief_text_model.requests) == 1
+    assert belief_agent.belief is belief
+
+
+def test_unparseable_candidates_still_report_the_belief(
+    belief_agent: Qwen3VLCUWMAgent, observation: dict
+) -> None:
+    """Record the belief update with the raw generation when no candidate is valid."""
+    with patch.object(
+        belief_agent._client.chat.completions, "create", return_value=completion("No idea.")
+    ):
+        response, actions = belief_agent.predict("Open example.com", observation)
+    assert actions == []
+    trace = json.loads(response)
+    assert trace["generation"] == "No idea."
+    assert trace["belief"]["claims"][0]["value"] == "Google Chrome"
+
+
+def test_reset_clears_the_belief_and_pending_transition(
+    belief_agent: Qwen3VLCUWMAgent,
+    belief_text_model: BeliefTextModel,
+    observation: dict,
+) -> None:
+    """Start every task from a new belief, initialized from its first screenshot."""
+    run_step(belief_agent, observation, selection=1)
+    belief_agent.reset()
+    assert belief_agent.belief is None
+    assert belief_agent.pending_transition is None
+    belief_text_model.responses = [json.dumps(INITIAL_OPERATIONS)]
+    run_step(belief_agent, observation, selection=1)
+    assert "Task instruction:" in belief_text_model.requests[-1][1]
+    assert len(belief_text_model.requests[-1][0]) == 1
+
+
+def test_unknown_belief_targets_are_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail at construction for a component that cannot be conditioned on the belief."""
+    monkeypatch.setattr(qwen3vl_cuwm, "load_cuwm_config", lambda path: {})
+    monkeypatch.setattr(qwen3vl_cuwm, "build_cuwm", lambda settings: None)
+    with pytest.raises(ValueError, match="belief_targets"):
+        Qwen3VLCUWMAgent({"belief_targets": ["selection"]})
+
+
+def test_committed_belief_agent_configuration_builds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compose the belief agent with the raw benchmark models from the shipped configuration."""
+    repo_root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(repo_root)
+    for variable in ("OPENAI_BASE_URL", "IMAGE_BASE_URL"):
+        monkeypatch.setenv(variable, "https://inference.test/v1")
+    for variable in ("OPENAI_API_KEY", "IMAGE_API_KEY"):
+        monkeypatch.setenv(variable, "test-key")
+    with (repo_root / "config" / "agent-qwen3vl-belief.toml").open("rb") as config_file:
+        built_agent = Qwen3VLCUWMAgent(tomllib.load(config_file))
+    assert built_agent.belief_targets == ("policy", "world_model")
+    assert built_agent._belief_tracker is not None
+    assert built_agent._belief_tracker.mode == "evu"
+    text_model = built_agent._world_model._text_model
+    assert isinstance(text_model, OpenAITextModel)
+    assert text_model.model == "qwen3-vl"

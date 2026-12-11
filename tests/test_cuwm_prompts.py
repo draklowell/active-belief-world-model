@@ -207,7 +207,12 @@ def test_prompt_loading_is_independent_of_working_directory(
         assert hashlib.sha256(render_paper_reference(name).encode()).hexdigest() == digest
 
 
-DESKTOP_CONTEXT = {"image": "{image}", "action": "{action}", "gui_description": "{gui_description}"}
+DESKTOP_CONTEXT = {
+    "image": "{image}",
+    "action": "{action}",
+    "gui_description": "{gui_description}",
+    "belief": None,
+}
 
 
 def test_desktop_transition_keeps_the_paper_instructions_without_an_application() -> None:
@@ -229,6 +234,23 @@ def test_desktop_transition_keeps_the_paper_instructions_without_an_application(
     assert all(section in desktop_prompt for section in shared_sections)
     assert "Action:\n{action}\n" in paper_prompt
     assert "Action:\n```json\n{action}\n```\n" in desktop_prompt
+
+
+def test_desktop_transition_adds_only_the_belief_sections() -> None:
+    """Insert the belief input, its usage rule, and its value without changing other text."""
+    stateless = render("cuwm-qwen3vl/textual_state_transition.j2", **DESKTOP_CONTEXT)
+    conditioned = render(
+        "cuwm-qwen3vl/textual_state_transition.j2",
+        **DESKTOP_CONTEXT | {"belief": '[{"entity": "clipboard"}]'},
+    )
+    assert "belief" not in stateless.lower()
+    assert (
+        '{gui_description}\n\nBelief About Environment State:\n[{"entity": "clipboard"}]\n\n---'
+        in conditioned
+    )
+    added_lines = set(conditioned.splitlines()) - set(stateless.splitlines())
+    assert len(added_lines) == 4
+    assert set(stateless.splitlines()) <= set(conditioned.splitlines())
 
 
 @pytest.mark.parametrize("missing", DESKTOP_CONTEXT)
