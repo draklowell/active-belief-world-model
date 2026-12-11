@@ -822,3 +822,45 @@ def test_build_cuwm_rejects_an_unknown_image_backend(monkeypatch: pytest.MonkeyP
     }
     with pytest.raises(ValueError, match="Unsupported CUWM visual backend: 'mage_flow'"):
         build_cuwm(settings)
+
+
+def test_text_model_attaches_several_screenshots_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send every screenshot before the prompt, in the order the prompt refers to them."""
+    sizes: list[tuple[int, int]] = []
+
+    def send_response(
+        client: httpx2.Client, request: httpx2.Request, **options: object
+    ) -> httpx2.Response:
+        content = json.loads(request.read())["messages"][1]["content"]
+        assert [part["type"] for part in content] == ["image_url", "image_url", "text"]
+        assert content[2] == {"type": "text", "text": "Compare"}
+        for part in content[:2]:
+            image_bytes = base64.b64decode(part["image_url"]["url"].split(",", 1)[1])
+            with Image.open(BytesIO(image_bytes)) as image:
+                sizes.append(image.size)
+        return httpx2.Response(
+            200,
+            request=request,
+            json={
+                "id": "text-response",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "text-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "Verified"},
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setenv("CUWM_TEST_API_KEY", "test-key")
+    monkeypatch.setattr(httpx2.Client, "send", send_response)
+    model = OpenAITextModel(
+        model="text-model", base_url="https://text.test/v1", api_key_env="CUWM_TEST_API_KEY"
+    )
+    before, after = encode_png((31, 17), "blue"), encode_png((8, 4), "red")
+    assert model.generate_from_images([before, after], "Compare", system_prompt="") == "Verified"
+    assert sizes == [(31, 17), (8, 4)]

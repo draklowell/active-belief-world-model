@@ -1,0 +1,12 @@
+{% include "belief/tracker_role.j2" %}
+
+The attached image is the first screenshot of the task. No action has been executed yet, so the belief starts from what this screenshot shows.
+
+Task instruction:
+{{ instruction }}
+
+{% if structured %}{% include "belief/claim_rules.j2" %}
+
+Record the initial belief, such as the application in focus, open windows and documents, and the visible state relevant to the task, as "upsert" operations with "observation" evidence. Record information that the task depends on but the screenshot does not show, such as whether a document is saved, as an "upsert" with a null value and "unknown" certainty.
+
+{% include "belief/operations_format.j2" %}{% else %}Describe the initial belief in one short paragraph of plain text: the application in focus, open windows and documents, the visible state relevant to the task, and the relevant information that the screenshot does not show. State how certain each statement is, using the words certain, likely, uncertain, or unknown. Do not output JSON, lists, or text other than the paragraph.{% endif %}
