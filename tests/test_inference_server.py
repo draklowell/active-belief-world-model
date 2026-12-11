@@ -13,6 +13,7 @@ from inference_server.settings import (
     SERVE_SCRIPT_PATH,
     build_client_environment,
     build_server_environment,
+    describe_deployment,
     load_server_settings,
     read_secrets,
     validate_models,
@@ -263,6 +264,62 @@ class TestSettings:
         path = tmp_path / "server.toml"
         path.write_text('image = "x"\n[vlm]\nmodel = "a"\n[diffusion]\nmodel = "b"\n')
         with pytest.raises(ValueError, match=r"\[kaggle\]"):
+            load_server_settings(path)
+
+    def test_modal_deployment_runs_each_server_on_its_own_gpu(self) -> None:
+        settings = load_server_settings(DEFAULT_CONFIG_PATH)
+        settings["modal"] |= {"diffusion_gpu": "H100", "gpu_hourly_usd": 1.95}
+        assert describe_deployment(settings, "modal") == {
+            "backend": "modal",
+            "image": "vllm/vllm-omni:v0.30.0",
+            "gpu_hourly_usd": 1.95,
+            "servers": {
+                "vlm": {
+                    "model": "Qwen/Qwen3-VL-8B-Instruct",
+                    "served_model_name": "qwen3-vl",
+                    "roles": ["policy", "cuwm_text", "belief"],
+                    "instance": "vlm",
+                    "gpu": "L40S",
+                },
+                "diffusion": {
+                    "model": "black-forest-labs/FLUX.2-klein-4B",
+                    "served_model_name": "flux2-klein",
+                    "roles": ["cuwm_image"],
+                    "instance": "diffusion",
+                    "gpu": "H100",
+                },
+            },
+        }
+
+    @pytest.mark.parametrize(
+        ("backend", "gpu", "num_gpus"),
+        [
+            ("vastai", "RTX_PRO_6000_WS", 1),
+            ("colab", "gpu/h100", None),
+            ("kaggle", "NvidiaTeslaT4", None),
+        ],
+    )
+    def test_single_machine_backends_share_one_instance(
+        self, backend: str, gpu: str, num_gpus: int | None
+    ) -> None:
+        deployment = describe_deployment(load_server_settings(DEFAULT_CONFIG_PATH), backend)
+        assert "gpu_hourly_usd" not in deployment
+        for server in deployment["servers"].values():
+            assert (server["instance"], server["gpu"], server.get("num_gpus")) == (
+                backend,
+                gpu,
+                num_gpus,
+            )
+
+    @pytest.mark.parametrize("rate", ["-1", "true", '"1.5"'])
+    def test_invalid_hourly_rate_is_rejected(self, tmp_path: Path, rate: str) -> None:
+        path = tmp_path / "server.toml"
+        path.write_text(
+            DEFAULT_CONFIG_PATH.read_text().replace(
+                "[modal]\n", f"[modal]\ngpu_hourly_usd = {rate}\n"
+            )
+        )
+        with pytest.raises(ValueError, match="modal.gpu_hourly_usd"):
             load_server_settings(path)
 
     @pytest.mark.parametrize("models", [[], ["vlm", "vlm"], ["audio"]])

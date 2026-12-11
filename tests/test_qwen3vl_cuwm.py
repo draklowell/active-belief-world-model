@@ -16,6 +16,7 @@ from agents.base import Agent
 from agents.qwen3vl_common import build_computer_use_tool
 from agents.qwen3vl_cuwm import Qwen3VLCUWMAgent, build_option_schema
 from belief.tracker import BeliefTracker
+from experiment_log import ExperimentLog
 from prompts import render
 from world_models import CUWM
 from world_models.backends.openai_text import OpenAITextModel, TruncatedResponseError
@@ -1122,3 +1123,45 @@ def test_committed_belief_agent_configurations_build(
     assert isinstance(image_model, VLLMOmniImageModel)
     assert text_model.model == text_model_name
     assert image_model.lora_path == image_lora_path
+
+
+def read_belief_spans(experiment: ExperimentLog) -> list[dict]:
+    """Read the `belief` spans that a task recorded.
+
+    Args:
+        experiment: Experiment holding one task, `task-1`.
+
+    Returns:
+        Belief span records in completion order.
+    """
+    lines = (experiment.root / "tasks/task-1/spans.jsonl").read_text(encoding="utf-8")
+    records = [json.loads(line) for line in lines.splitlines()]
+    return [record for record in records if record["name"] == "belief"]
+
+
+def test_belief_runs_record_the_belief_of_every_step(
+    belief_agent: Qwen3VLCUWMAgent, observation: dict, tmp_path: Path
+) -> None:
+    """Record b_t with the tracker mode as a span output at every step of a belief run."""
+    experiment = ExperimentLog(tmp_path / "experiment")
+    with experiment.start_task("chrome", "task-1"):
+        run_step(belief_agent, observation, selection=2)
+        run_step(belief_agent, {"screenshot": encode_png((1000, 1000), "black")}, selection=1)
+    first, second = read_belief_spans(experiment)
+    assert (first["inputs"], second["inputs"]) == ({"step": 0}, {"step": 1})
+    assert first["outputs"]["mode"] == second["outputs"]["mode"] == "evu"
+    assert first["outputs"]["step"] == 0
+    assert first["outputs"]["claims"][0]["value"] == "Google Chrome"
+    assert second["outputs"]["step"] == 1
+    assert second["outputs"]["claims"] == first["outputs"]["claims"]
+    assert second["outputs"]["text"] == ""
+
+
+def test_runs_without_belief_record_no_belief(
+    agent: Qwen3VLCUWMAgent, observation: dict, tmp_path: Path
+) -> None:
+    """Record nothing extra when the agent tracks no belief."""
+    experiment = ExperimentLog(tmp_path / "experiment")
+    with experiment.start_task("chrome", "task-1"):
+        run_step(agent, observation, selection=1)
+    assert read_belief_spans(experiment) == []

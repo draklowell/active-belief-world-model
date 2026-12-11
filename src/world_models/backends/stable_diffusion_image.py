@@ -8,7 +8,7 @@ from openai import OpenAI
 from PIL import Image, ImageOps
 
 from endpoint_retry import retry_unavailable_endpoint
-from experiment_log import SpanType, span
+from experiment_log import ModelRole, SpanType, span
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +123,7 @@ class StableDiffusionImageModel:
                 "size": size,
                 **extra_fields,
             },
+            attributes={"role": ModelRole.CUWM_IMAGE},
         ) as edit_span:
             response = self.client.images.edit(
                 model=self.model,

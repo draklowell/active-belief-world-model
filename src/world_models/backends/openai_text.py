@@ -8,7 +8,7 @@ from openai.types.chat import ChatCompletionContentPartParam, ChatCompletionMess
 from PIL import Image
 
 from endpoint_retry import retry_unavailable_endpoint
-from experiment_log import SpanType, span
+from experiment_log import ModelRole, SpanType, span
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,7 @@ class OpenAITextModel:
             or None to omit it and keep the server default.
         chat_template_kwargs: Options for the server's chat template, such as
             `{"enable_thinking": False}` for Qwen3.5, or None to send none.
+        role: Purpose recorded on every request span, the CUWM textual stage by default.
     """
 
     def __init__(
@@ -43,8 +44,10 @@ class OpenAITextModel:
         timeout: float = 120.0,
         repetition_penalty: float | None = None,
         chat_template_kwargs: dict | None = None,
+        role: ModelRole = ModelRole.CUWM_TEXT,
     ) -> None:
         self.model = model
+        self.role = role
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.repetition_penalty = repetition_penalty
@@ -122,6 +125,7 @@ class OpenAITextModel:
                 "temperature": self.temperature,
             }
             | extra_body,
+            attributes={"role": self.role},
         ) as completion_span:
             response = self.client.chat.completions.create(
                 model=self.model,

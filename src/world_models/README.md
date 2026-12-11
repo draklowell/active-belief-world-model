@@ -290,10 +290,15 @@ match the server's served model name.
 `lora_path` requests a PEFT LoRA adapter with every edit as the `lora` form field, a JSON
 object with `name`, `path`, and the optional `lora_scale` as `scale`. The path is a directory
 on the server or a Hugging Face repository, which the server downloads. vLLM-Omni 0.30
-deactivates all adapters for a request without `lora`, so the adapter is named per request
-instead of at server startup. `config/cuwm-vllm-omni-lora.toml` sets a placeholder
-`lora_path` for FLUX.2-klein-4B and requests the Qwen3-VL text adapter by its served name
-`qwen3-vl-cuwm`; see the [belief README](../belief/README.md#raw-models-and-lora-adapters).
+deactivates all adapters for a request without `lora`, so the image adapter is named per
+request, and the diffusion server is started without `--lora-path` or `--lora-backend`. Text
+adapters work the other way: vLLM registers them at startup and the text client selects one
+through `model`, its served name. `config/cuwm-vllm-omni-lora.toml` sets a placeholder
+`lora_path` for FLUX.2-klein-4B and requests the Qwen3-VL-8B-Instruct text adapter by its
+served name `qwen3-vl-cuwm`; see the
+[belief README](../belief/README.md#raw-models-and-lora-adapters). The
+[training handoff](../training/README.md#export-and-handoff) writes `lora_path` for a trained
+adapter.
 
 ### Deployment
 

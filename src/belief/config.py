@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Any
 
 from belief.tracker import BELIEF_MODES, BeliefTracker
+from experiment_log import ModelRole
 from world_models.backends.openai_text import OpenAITextModel
 
 
@@ -32,8 +33,9 @@ def build_belief_tracker(settings: dict[str, Any]) -> BeliefTracker:
 
     Returns:
         Belief tracker in the configured mode, requesting the configured served model, which
-        may be a base model or the name of a LoRA adapter on the same vLLM server.
+        may be a base model or the name of a LoRA adapter on the same vLLM server, and
+        recording its requests with the `belief` role.
     """
     client_settings = settings.copy()
     mode = client_settings.pop("mode")
-    return BeliefTracker(OpenAITextModel(**client_settings), mode)
+    return BeliefTracker(OpenAITextModel(**client_settings, role=ModelRole.BELIEF), mode)

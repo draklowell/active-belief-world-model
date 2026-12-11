@@ -9,7 +9,7 @@ from openai.types.chat import ChatCompletionMessageParam
 from PIL import Image
 
 from endpoint_retry import retry_unavailable_endpoint
-from experiment_log import SpanType, span
+from experiment_log import ModelRole, SpanType, span
 from prompts import render
 
 
@@ -195,7 +195,8 @@ def request_chat_completion(
 ) -> str:
     """Call an OpenAI-compatible endpoint with chat completion messages.
 
-    The request and the full response are recorded as a `chat_completion` span.
+    The request and the full response are recorded as a `chat_completion` span with the
+    `policy` role.
 
     Args:
         client: OpenAI-compatible client connected to the served Qwen3-VL model.
@@ -218,6 +219,7 @@ def request_chat_completion(
             "temperature": temperature,
             "top_p": top_p,
         },
+        attributes={"role": ModelRole.POLICY},
     ) as completion_span:
         response = client.chat.completions.create(
             model=model,

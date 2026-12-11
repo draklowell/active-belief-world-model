@@ -158,14 +158,18 @@ tasks in a second shell:
 uv run python scripts/benchmark.py \
   --agent-path agents.qwen3vl.Qwen3VLAgent \
   --agent-config config/agent-qwen3vl.toml \
-  --tasks evaluation_examples/small.json \
+  --tasks evaluation_examples/small.json --inference-backend modal \
   --experiment-name qwen3vl --experiment-tags agent=qwen3vl
 uv run python scripts/benchmark.py \
   --agent-path agents.qwen3vl_cuwm.Qwen3VLCUWMAgent \
   --agent-config config/agent-qwen3vl-cuwm.toml \
-  --tasks evaluation_examples/small.json \
+  --tasks evaluation_examples/small.json --inference-backend modal \
   --experiment-name qwen3vl-cuwm --experiment-tags agent=qwen3vl-cuwm
 ```
+
+`--inference-backend` names the launcher's backend, and `--inference-config` its TOML when it
+is not `config/inference-server.toml`, so that the run records the GPU of each server and
+estimates its GPU cost (see [Benchmark results](#benchmark-results)).
 
 The CUWM agent with an [active belief state](src/belief/README.md) runs the same way with
 `config/agent-qwen3vl-belief.toml` (raw models) or `config/agent-qwen3vl-belief-lora.toml`
@@ -175,7 +179,7 @@ The CUWM agent with an [active belief state](src/belief/README.md) runs the same
 uv run python scripts/benchmark.py \
   --agent-path agents.qwen3vl_cuwm.Qwen3VLCUWMAgent \
   --agent-config config/agent-qwen3vl-belief.toml \
-  --tasks evaluation_examples/small.json \
+  --tasks evaluation_examples/small.json --inference-backend modal \
   --experiment-name qwen3vl-cuwm-belief --experiment-tags agent=qwen3vl-cuwm-belief
 ```
 
@@ -199,7 +203,9 @@ uv run python scripts/benchmark.py <same arguments> \
 ```
 
 Resuming keeps tasks that finished without an error and requires the original agent, agent
-configuration, settings, tags, and task manifest, so one experiment never mixes runs.
+configuration, settings, tags, task manifest, and inference deployment, so one experiment
+never mixes runs. A rerun task starts a new span file, so its earlier attempt is not counted
+in the model usage or GPU estimate.
 
 ## Benchmark results
 
@@ -208,11 +214,13 @@ which defaults to `BENCHMARK_OUTPUT_DIR` or `.artifacts/experiments`:
 
 ```
 {output_dir}/{experiment}/
-├── experiment.json        # name, creation time, tags, settings, agent configuration, tasks
-├── summary.json           # aggregate metrics and per-task results
+├── experiment.json        # name, creation time, tags, settings, agent configuration, tasks,
+│                          # inference deployment
+├── summary.json           # aggregate metrics, per-task results, model usage, GPU usage
 ├── images/{sha256}.png    # every distinct image, stored once
 └── tasks/{task_id}/
-    ├── task.json          # domain, status, timestamps, score and steps, or error traceback
+    ├── task.json          # domain, status, timestamps, score and steps, or error traceback,
+    │                      # model usage
     ├── spans.jsonl        # one finished span per line
     └── recording.mp4      # screen recording of the task
 ```
@@ -223,11 +231,40 @@ never reported as a higher success rate. `average_steps` and `minimum_steps` cov
 tasks, and `num_completed`, `num_failed`, and `num_missing` count the task statuses.
 
 Each line of `spans.jsonl` holds `span_id`, `parent_id`, `name`, `span_type`, `status`,
-`start_time`, `end_time`, an optional `error`, `inputs`, and `outputs`. The spans of one task
-form a tree: `task`, `reset`, `step_N`, `predict`, `action_N`, and `record_video`, with a
-`chat_completion` or `image_edit` span for every model request made inside `predict`. Images
-in inputs and outputs are replaced by `{"image": "images/{sha256}.png"}`, relative to the
-experiment folder, so a screenshot resent in later requests is written only once.
+`start_time`, `end_time`, an optional `error`, `attributes`, `inputs`, and `outputs`. The
+spans of one task form a tree: `task`, `reset`, `step_N`, `predict`, `action_N`, and
+`record_video`, with a `chat_completion` or `image_edit` span for every model request made
+inside `predict`. Images in inputs and outputs are replaced by
+`{"image": "images/{sha256}.png"}`, relative to the experiment folder, so a screenshot resent
+in later requests is written only once. Belief runs add a `belief` span per step whose
+outputs hold the belief b_t: the tracker `mode` with the belief's `step`, `claims`, and
+`text`.
+
+Every model request span, one per attempt including retries, records:
+
+| Field              | Location                                                                            |
+| ------------------ | ----------------------------------------------------------------------------------- |
+| Role               | `attributes.role`: `policy`, `cuwm_text`, `cuwm_image`, or `belief`                 |
+| Served model name  | `inputs.model`                                                                      |
+| Wall-clock seconds | `end_time` minus `start_time`                                                       |
+| Token usage        | `outputs.usage`: `prompt_tokens` and `completion_tokens`, or `null` if not reported |
+
+Image responses name their token counts `input_tokens` and `output_tokens`; the aggregates
+read both.
+
+`model_usage` in `task.json` aggregates the task's spans and in `summary.json` every task's
+spans: `requests`, `failed_requests`, `requests_with_usage`, `request_seconds`,
+`prompt_tokens`, `completion_tokens`, and `total_tokens`, with the same counts per served model
+in `by_model` and per role in `by_role`. Token totals cover only `requests_with_usage`.
+
+With `--inference-backend`, `experiment.json` holds `inference`: the backend, server image,
+optional `gpu_hourly_usd`, and per server its model, served name, request roles, serving
+instance, and GPU. `summary.json` then adds `gpu_usage` with the busy seconds of each instance,
+the union of its successful request intervals. With a configured `gpu_hourly_usd` it also
+reports `estimated_cost_usd` per instance and in total. The estimate is a lower bound, labeled
+`is_lower_bound`, because idle, cold-start, and scale-down time are not observed; the
+[inference server README](src/inference_server/README.md#gpu-cost-estimate) explains the
+basis. Without a rate, no dollar figure is reported.
 
 ## Reproducibility
 

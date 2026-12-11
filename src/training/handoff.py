@@ -90,7 +90,19 @@ def verify_checksums(directory: Path) -> None:
 def serving_configs(
     package: Path, serve_root: Path, textual: dict, visual: dict, adapter_name: str
 ) -> None:
-    """Generate opt-in server, CUWM and agent configurations."""
+    """Generate opt-in server, CUWM and agent configurations.
+
+    The textual adapter is registered at server startup and selected by its served name. The
+    visual adapter is selected per request through `[image_model].lora_path`, because
+    vLLM-Omni deactivates a startup adapter on the first request that names none.
+
+    Args:
+        package: Handoff directory receiving the generated TOML files.
+        serve_root: Path of the handoff package inside the inference server.
+        textual: Training summary of the textual export.
+        visual: Training summary of the visual export.
+        adapter_name: Adapter directory to serve, `adapter` or `best_adapter`.
+    """
     server = tomllib.loads(Path("config/inference-server.toml").read_text())
     cuwm = tomllib.loads(Path("config/cuwm-vllm-omni.toml").read_text())
     agent = tomllib.loads(Path("config/agent-qwen3vl-cuwm.toml").read_text())
@@ -120,14 +132,9 @@ def serving_configs(
     ]
     server["diffusion"]["model"] = str(serve_root / "checkpoints" / "flux2-klein")
     server["diffusion"]["served_model_name"] = VISUAL_MODEL
-    server["diffusion"]["extra_args"] += [
-        "--lora-backend",
-        "peft",
-        "--lora-path",
-        str(serve_root / "visual" / adapter_name),
-    ]
     cuwm["text_model"]["model"] = TEXTUAL_ADAPTER
     cuwm["image_model"]["model"] = VISUAL_MODEL
+    cuwm["image_model"]["lora_path"] = str(serve_root / "visual" / adapter_name)
     agent["cuwm_config"] = str(Path("handoff") / "cuwm.toml")
     for name, values in (("inference-server", server), ("cuwm", cuwm), ("agent", agent)):
         (package / f"{name}.toml").write_text(tomli_w.dumps(values), encoding="utf-8")
@@ -176,6 +183,9 @@ def prepare_handoff(
             "Place the package at `handoff/` in the benchmark checkout and pass "
             "`agent.toml` to the existing CUWM agent, or pass `cuwm.toml` when "
             "calling the world model directly. The agent policy still uses `qwen3-vl`. "
+            "The server registers the textual adapter at startup. `cuwm.toml` names the "
+            "visual adapter in every image request through `[image_model].lora_path`, "
+            "so the diffusion server needs no LoRA flag.\n\n"
             "Use the repository's original configs to select the frozen baseline.\n\n"
             "Before benchmark use, run the lightweight validation commands in the "
             "training README and verify both adapters on the actual server. "

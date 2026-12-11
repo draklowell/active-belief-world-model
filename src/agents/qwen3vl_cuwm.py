@@ -20,6 +20,7 @@ from agents.qwen3vl_common import (
 from belief.config import build_belief_tracker, load_belief_config
 from belief.state import BeliefState
 from belief.tracker import ExecutedTransition
+from experiment_log import SpanType, span
 from prompts import render
 from world_models.backends.openai_text import TruncatedResponseError
 from world_models.config import build_cuwm, load_cuwm_config
@@ -238,15 +239,17 @@ class Qwen3VLCUWMAgent(Agent):
     def _track_belief(self, instruction: str, screenshot: bytes) -> dict:
         if self._belief_tracker is None:
             return {}
-        if self.belief is None:
-            self.belief, belief_trace = self._belief_tracker.initialize(screenshot, instruction)
-        elif self.pending_transition is not None:
-            self.belief, belief_trace = self._belief_tracker.update(
-                self.belief, self.pending_transition, screenshot, instruction
-            )
-            self.pending_transition = None
-        else:
-            belief_trace = {}
+        with span("belief", SpanType.CHAIN, inputs={"step": len(self.actions)}) as belief_span:
+            if self.belief is None:
+                self.belief, belief_trace = self._belief_tracker.initialize(screenshot, instruction)
+            elif self.pending_transition is not None:
+                self.belief, belief_trace = self._belief_tracker.update(
+                    self.belief, self.pending_transition, screenshot, instruction
+                )
+                self.pending_transition = None
+            else:
+                belief_trace = {}
+            belief_span.outputs = {"mode": self._belief_tracker.mode} | asdict(self.belief)
         return {"belief": asdict(self.belief), "belief_update": belief_trace}
 
     def _render_belief_for(self, target: str) -> str | None:
@@ -452,7 +455,8 @@ class Qwen3VLCUWMAgent(Agent):
         or whose every simulation is dropped, returns no commands and leaves history intact.
 
         With belief tracking, the step first initializes the belief from the first screenshot,
-        or updates it with the previously executed action and the current screenshot. Every
+        or updates it with the previously executed action and the current screenshot, and
+        records the resulting belief b_t with the tracker mode as a `belief` span. Every
         candidate is simulated with the same belief, so hypothetical actions never change it.
         The selected action and its predicted transition, if any, are kept for the next update.
 

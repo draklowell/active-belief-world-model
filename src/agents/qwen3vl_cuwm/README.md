@@ -291,8 +291,11 @@ executed action has no prediction.
 With `belief_config`, each step first initializes or updates a belief about state that the
 screenshot does not show, from the previously executed action and the current screenshot,
 and passes it to the generation and selection prompts and to every CUWM textual prediction.
-Candidate simulations never change the belief. Without `belief_config` the prompts and
-requests are unchanged. The [belief README](../../belief/README.md) describes the modes,
+Candidate simulations never change the belief. Each step records the resulting belief b_t
+in the experiment log as a `belief` span, whose inputs hold the number of executed actions
+and whose outputs hold the tracker `mode` with the belief's `step`, `claims`, and `text`.
+Without `belief_config` the prompts and requests are unchanged and no `belief` span is
+recorded. The [belief README](../../belief/README.md) describes the modes,
 the LoRA setup, and the ablations.
 [`config/agent-qwen3vl-belief.toml`](../../../config/agent-qwen3vl-belief.toml) uses the raw
 models and
