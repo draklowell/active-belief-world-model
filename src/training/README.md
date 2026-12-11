@@ -376,6 +376,30 @@ running this check. Direct vLLM-Omni adapter loading and output quality are
 pending live verification.
 
 ```bash
+hf download black-forest-labs/FLUX.2-klein-4B \
+  --revision e7b7dc27f91deacad38e78976d1f2b499d76a294 \
+  --local-dir /models/handoff/checkpoints/flux2-klein
+```
+
+On the serving host, run these in separate processes in the configured
+vLLM-Omni environment. Select the devices and API keys for the host.
+
+```bash
+vllm serve Qwen/Qwen3-VL-8B-Instruct \
+  --revision 0c351dd01ed87e9c1b53cbc748cba10e6187ff3b \
+  --served-model-name qwen3-vl --port 8000 --enable-lora --max-lora-rank 16 \
+  --lora-modules cuwm-textual-lora=/models/handoff/textual/best_adapter
+
+vllm serve /models/handoff/checkpoints/flux2-klein --omni \
+  --served-model-name flux2-klein-cuwm --port 8001 --lora-backend peft \
+  --lora-path /models/handoff/visual/best_adapter
+```
+
+Set `OPENAI_BASE_URL` and `IMAGE_BASE_URL` to those endpoints with the
+`/v1` suffix. Set `OPENAI_API_KEY` and `IMAGE_API_KEY` to the serving keys,
+or use placeholder values for unauthenticated loopback servers.
+
+```bash
 uv run python scripts/smoke_cuwm_inference.py --config handoff/cuwm.toml \
   --dataset-dir data/processed/cuwm_export_edit --image-root data/raw/cuwm \
   --output-dir .artifacts/training/serving-smoke
