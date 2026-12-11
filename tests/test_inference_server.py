@@ -141,6 +141,31 @@ class TestBuildCommands:
         assert "--enforce-eager" not in command
         assert command[-4:] == ["--api-key", "sk-test", "--chat-template", "a b"]
 
+    def test_vlm_command_omits_lora_flags_without_adapters(
+        self, serve: ModuleType, server_settings: dict[str, str]
+    ) -> None:
+        assert not any("lora" in argument for argument in serve.build_vlm_command(server_settings))
+
+    def test_vlm_command_serves_configured_lora_adapters(
+        self, serve: ModuleType, server_settings: dict[str, str]
+    ) -> None:
+        server_settings |= {
+            "API_KEY": "sk-test",
+            "VLM_LORA_MODULES": "qwen3-vl-cuwm=org/cuwm qwen3-vl-belief=/adapters/belief",
+            "VLM_MAX_LORA_RANK": "32",
+        }
+        command = serve.build_vlm_command(server_settings)
+        lora_start = command.index("--enable-lora")
+        assert command[lora_start : lora_start + 6] == [
+            "--enable-lora",
+            "--max-lora-rank",
+            "32",
+            "--lora-modules",
+            "qwen3-vl-cuwm=org/cuwm",
+            "qwen3-vl-belief=/adapters/belief",
+        ]
+        assert command[lora_start + 6 :] == ["--api-key", "sk-test"]
+
     def test_diffusion_command(self, serve: ModuleType, server_settings: dict[str, str]) -> None:
         assert serve.build_diffusion_command(server_settings) == [
             "vllm",
@@ -187,6 +212,24 @@ class TestSettings:
     def test_committed_configuration_loads(self) -> None:
         settings = load_server_settings(DEFAULT_CONFIG_PATH)
         assert settings["diffusion"]["model"] == "black-forest-labs/FLUX.2-klein-4B"
+
+    def test_lora_configuration_serves_the_text_adapter(
+        self, serve: ModuleType, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        settings = load_server_settings(REPO_ROOT / "config" / "inference-server-lora.toml")
+        default_settings = load_server_settings(DEFAULT_CONFIG_PATH)
+        assert settings["diffusion"] == default_settings["diffusion"]
+        for name, value in build_server_environment(settings, ["vlm"], {}).items():
+            monkeypatch.setenv(name, value)
+        command = serve.build_vlm_command(serve.read_settings(["vlm"], 1))
+        lora_start = command.index("--enable-lora")
+        assert command[lora_start : lora_start + 5] == [
+            "--enable-lora",
+            "--max-lora-rank",
+            "16",
+            "--lora-modules",
+            "qwen3-vl-cuwm=PLACEHOLDER/qwen3-vl-8b-cuwm-lora",
+        ]
 
     def test_image_matches_docker_inference_server(self) -> None:
         match = re.search(r"^ARG VLLM_OMNI_IMAGE=(\S+)$", DOCKERFILE_PATH.read_text(), re.M)

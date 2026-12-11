@@ -1,0 +1,42 @@
+image = "vllm/vllm-omni:v0.30.0"
+
+[vlm]
+model = "Qwen/Qwen3-VL-8B-Instruct"
+served_model_name = "qwen3-vl"
+lora_modules = ["qwen3-vl-cuwm=PLACEHOLDER/qwen3-vl-8b-cuwm-lora"]
+max_lora_rank = 16
+max_model_len = 60000
+enforce_eager = true
+extra_args = []
+
+[diffusion]
+model = "black-forest-labs/FLUX.2-klein-4B"
+served_model_name = "flux2-klein"
+extra_args = []
+
+[kaggle]
+accelerator = "NvidiaTeslaT4"
+hostname = "inference-server"
+models = ["vlm"]
+
+[colab]
+accelerator = "gpu/h100"
+hostname = "inference-server"
+models = ["vlm", "diffusion"]
+
+[vastai]
+image = "ghcr.io/draklowell/active-belief-world-model/inference-server:latest"
+gpu = "RTX_PRO_6000_WS"
+num_gpus = 1
+disk = 100
+min_cuda_version = 13.0
+models = ["vlm", "diffusion"]
+
+[modal]
+app_name = "abwm-inference-server"
+vlm_gpu = "L40S"
+diffusion_gpu = "L40S"
+scaledown_window = 900
+startup_timeout = 1200
+max_containers = 1
+models = ["vlm", "diffusion"]

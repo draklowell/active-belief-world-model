@@ -19,6 +19,7 @@ from belief.tracker import BeliefTracker
 from prompts import render
 from world_models import CUWM
 from world_models.backends.openai_text import OpenAITextModel
+from world_models.backends.vllm_omni_image import VLLMOmniImageModel
 
 CANDIDATES = [
     {
@@ -882,19 +883,34 @@ def test_unknown_belief_targets_are_rejected(monkeypatch: pytest.MonkeyPatch) ->
         Qwen3VLCUWMAgent({"belief_targets": ["selection"]})
 
 
-def test_committed_belief_agent_configuration_builds(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Compose the belief agent with the raw benchmark models from the shipped configuration."""
+@pytest.mark.parametrize(
+    "name, text_model_name, image_lora_path",
+    [
+        ("agent-qwen3vl-belief.toml", "qwen3-vl", None),
+        ("agent-qwen3vl-belief-lora.toml", "qwen3-vl-cuwm", "PLACEHOLDER/flux2-klein-4b-cuwm-lora"),
+    ],
+)
+def test_committed_belief_agent_configurations_build(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    text_model_name: str,
+    image_lora_path: str | None,
+) -> None:
+    """Compose the raw and LoRA belief agents from the shipped configuration files."""
     repo_root = Path(__file__).resolve().parents[1]
     monkeypatch.chdir(repo_root)
     for variable in ("OPENAI_BASE_URL", "IMAGE_BASE_URL"):
         monkeypatch.setenv(variable, "https://inference.test/v1")
     for variable in ("OPENAI_API_KEY", "IMAGE_API_KEY"):
         monkeypatch.setenv(variable, "test-key")
-    with (repo_root / "config" / "agent-qwen3vl-belief.toml").open("rb") as config_file:
+    with (repo_root / "config" / name).open("rb") as config_file:
         built_agent = Qwen3VLCUWMAgent(tomllib.load(config_file))
     assert built_agent.belief_targets == ("policy", "world_model")
     assert built_agent._belief_tracker is not None
     assert built_agent._belief_tracker.mode == "evu"
     text_model = built_agent._world_model._text_model
+    image_model = built_agent._world_model._image_model
     assert isinstance(text_model, OpenAITextModel)
-    assert text_model.model == "qwen3-vl"
+    assert isinstance(image_model, VLLMOmniImageModel)
+    assert text_model.model == text_model_name
+    assert image_model.lora_path == image_lora_path

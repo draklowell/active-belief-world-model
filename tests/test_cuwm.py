@@ -895,3 +895,45 @@ def test_paper_prompt_set_rejects_a_belief() -> None:
             belief="[]",
         )
     text_model.generate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "lora_scale, expected_lora",
+    [
+        (None, {"name": "org/adapter", "path": "org/adapter"}),
+        (0.5, {"name": "org/adapter", "path": "org/adapter", "scale": 0.5}),
+    ],
+)
+def test_vllm_omni_requests_the_configured_lora_adapter(
+    monkeypatch: pytest.MonkeyPatch, lora_scale: float | None, expected_lora: dict
+) -> None:
+    """Name the adapter in every edit, because vLLM-Omni deactivates adapters otherwise."""
+    monkeypatch.setenv("CUWM_TEST_API_KEY", "test-key")
+    model = VLLMOmniImageModel(
+        model="flux2-klein",
+        base_url="https://image.test/v1",
+        api_key_env="CUWM_TEST_API_KEY",
+        seed=2026,
+        lora_path="org/adapter",
+        lora_scale=lora_scale,
+    )
+    prompt, fields = model.build_edit_request("Edit")
+    assert prompt == "Edit"
+    assert fields["seed"] == 2026
+    assert json.loads(str(fields["lora"])) == expected_lora
+
+
+def test_build_cuwm_loads_the_lora_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Request the text adapter by its served name and the image adapter per edit."""
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://text.test/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("IMAGE_BASE_URL", "https://image.test/v1")
+    monkeypatch.setenv("IMAGE_API_KEY", "test-key")
+    path = Path(__file__).parent.parent / "config" / "cuwm-vllm-omni-lora.toml"
+    cuwm = build_cuwm(load_cuwm_config(path))
+    assert isinstance(cuwm._text_model, OpenAITextModel)
+    assert cuwm._text_model.model == "qwen3-vl-cuwm"
+    assert isinstance(cuwm._image_model, VLLMOmniImageModel)
+    assert cuwm._image_model.model == "flux2-klein"
+    _, fields = cuwm._image_model.build_edit_request("Edit")
+    assert json.loads(str(fields["lora"]))["path"] == "PLACEHOLDER/flux2-klein-4b-cuwm-lora"
