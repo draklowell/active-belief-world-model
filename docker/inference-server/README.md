@@ -36,6 +36,8 @@ these variables from `config/inference-server.toml`.
 | `VLM_GPU_MEMORY_UTILIZATION`     | automatic                           | Fraction of GPU memory reserved by the VLM               |
 | `VLM_ENFORCE_EAGER`              | `true`                              | Pass `--enforce-eager` to the VLM                        |
 | `VLM_CUDA_VISIBLE_DEVICES`       | automatic                           | GPU indices visible to the VLM                           |
+| `VLM_LORA_MODULES`               | empty                               | Space-separated `name=path` LoRA adapters served by name |
+| `VLM_MAX_LORA_RANK`              | `16`                                | Highest adapter rank, used when adapters are set         |
 | `VLM_EXTRA_ARGS`                 | empty                               | Additional `vllm serve` arguments for the VLM            |
 | `DIFFUSION_MODEL`                | `black-forest-labs/FLUX.2-klein-4B` | Hugging Face identifier of the image editing model       |
 | `DIFFUSION_SERVED_MODEL_NAME`    | `flux2-klein`                       | Model name clients send; empty uses the model identifier |
@@ -46,6 +48,12 @@ these variables from `config/inference-server.toml`.
 
 Extra arguments are split with shell quoting rules, for example
 `DIFFUSION_EXTRA_ARGS="--enable-cpu-offload --vae-use-tiling"`.
+
+`VLM_LORA_MODULES="qwen3-vl-cuwm=org/adapter"` adds `--enable-lora`, `--max-lora-rank`, and
+`--lora-modules`, so the VLM serves each adapter under its name next to the base model, and
+clients request it as the `model`. A path that is neither absolute nor local is downloaded by
+vLLM as a Hugging Face repository. The diffusion server needs no flag for LoRA: clients name
+the adapter in each image edit request.
 
 The automatic values depend on the number of GPUs that `nvidia-smi` lists. Both models on
 one GPU share it, with the VLM reserving 45% of its memory. Both models on two or more GPUs

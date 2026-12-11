@@ -11,7 +11,7 @@ Research project on active belief world models for computer-use agents, evaluate
 
 ```
 .
-├── src/                  # agentnet.py, agents/, world_models/, and inference_server/ (GPU launcher)
+├── src/                  # agentnet.py, agents/, world_models/, belief/, and inference_server/ (GPU launcher)
 ├── scripts/              # benchmark, inference server, and AgentNet download scripts
 ├── app/                  # streamlit_app.py, placeholder for the results viewer
 ├── notebooks/            # research notebooks (see notebooks/README.md)
@@ -165,6 +165,18 @@ uv run python scripts/benchmark.py \
   --agent-config config/agent-qwen3vl-cuwm.toml \
   --tasks evaluation_examples/small.json \
   --experiment-name qwen3vl-cuwm --experiment-tags agent=qwen3vl-cuwm
+```
+
+The CUWM agent with an [active belief state](src/belief/README.md) runs the same way with
+`config/agent-qwen3vl-belief.toml` (raw models) or `config/agent-qwen3vl-belief-lora.toml`
+(LoRA adapters, served with `--config config/inference-server-lora.toml`):
+
+```bash
+uv run python scripts/benchmark.py \
+  --agent-path agents.qwen3vl_cuwm.Qwen3VLCUWMAgent \
+  --agent-config config/agent-qwen3vl-belief.toml \
+  --tasks evaluation_examples/small.json \
+  --experiment-name qwen3vl-cuwm-belief --experiment-tags agent=qwen3vl-cuwm-belief
 ```
 
 `small.json` holds 36 tasks across all ten domains. It and `test_nogdrive.json` (361 tasks,
