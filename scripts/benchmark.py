@@ -19,6 +19,12 @@ from desktop_env.desktop_env import DesktopEnv
 
 from agents.base import Agent
 from experiment_log import ExperimentLog, SpanType, TaskLog, span
+from inference_server.settings import (
+    BACKENDS,
+    DEFAULT_CONFIG_PATH,
+    describe_deployment,
+    load_server_settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +99,21 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=config("BENCHMARK_OUTPUT_DIR", default=".artifacts/experiments", cast=Path),
         help="Directory that receives one folder per experiment.",
+    )
+    parser.add_argument(
+        "--inference-backend",
+        choices=BACKENDS,
+        default=None,
+        help=(
+            "Backend that serves the models, recorded with the GPU of each server in "
+            "experiment.json for the GPU usage and cost estimate of summary.json."
+        ),
+    )
+    parser.add_argument(
+        "--inference-config",
+        type=Path,
+        default=DEFAULT_CONFIG_PATH,
+        help="Inference server TOML of the launcher (default: config/inference-server.toml).",
     )
     parser.add_argument(
         "--resume",
@@ -282,13 +303,19 @@ def run_tasks(
 
 
 def write_experiment_summary(
-    experiment: ExperimentLog, manifest_tasks: list[tuple[str, str]]
+    experiment: ExperimentLog,
+    manifest_tasks: list[tuple[str, str]],
+    inference: dict | None = None,
 ) -> None:
     """Summarize every manifest task from its `task.json`, scoring failed and missing tasks as 0.
+
+    The summary also aggregates the experiment's model requests and, with a known inference
+    deployment, estimates its GPU usage.
 
     Args:
         experiment: Experiment whose task records are summarized.
         manifest_tasks: Domain and task ID pairs of the task manifest, in manifest order.
+        inference: Inference deployment from `experiment.json`, or None when it is unknown.
     """
     task_records = pl.DataFrame(experiment.read_task_records(), schema=TASK_RECORD_SCHEMA)
     task_results = (
@@ -324,15 +351,16 @@ def write_experiment_summary(
             "Failed and missing tasks score 0. Rerun them with --resume %s", experiment.root
         )
 
-    experiment.write_summary(metrics, task_results.to_dicts())
+    experiment.write_summary(metrics, task_results.to_dicts(), inference)
 
 
 def main() -> None:
     """Load task definitions and evaluate them across isolated worker processes.
 
     A new run creates a timestamped experiment folder. With `--resume`, the run continues an
-    existing folder, which requires the same agent, settings, tags, and tasks, and evaluates
-    only tasks without a successful record. The summary always covers the whole manifest.
+    existing folder, which requires the same agent, settings, tags, tasks, and inference
+    deployment, and evaluates only tasks without a successful record. The summary always
+    covers the whole manifest.
     """
     logging.basicConfig(
         level=logging.INFO,
@@ -391,12 +419,19 @@ def main() -> None:
         "settings": settings,
         "agent_config": agent_config,
         "tasks": manifest,
+        "inference": (
+            describe_deployment(load_server_settings(args.inference_config), args.inference_backend)
+            if args.inference_backend is not None
+            else None
+        ),
     }
 
     if args.resume:
         experiment = ExperimentLog(args.resume)
         metadata = json.loads((experiment.root / "experiment.json").read_text(encoding="utf-8"))
-        changed_fields = [key for key, value in run_definition.items() if metadata[key] != value]
+        changed_fields = [
+            key for key, value in run_definition.items() if metadata.get(key) != value
+        ]
         if changed_fields:
             raise ValueError(
                 f"Cannot resume {experiment.root}: {', '.join(changed_fields)} differ from "
@@ -448,7 +483,11 @@ def main() -> None:
                 except Exception:
                     logger.exception("A benchmark worker stopped before finishing its tasks")
 
-    write_experiment_summary(experiment, [(domain, task_id) for domain, task_id, _ in tasks])
+    write_experiment_summary(
+        experiment,
+        [(domain, task_id) for domain, task_id, _ in tasks],
+        run_definition["inference"],
+    )
 
 
 if __name__ == "__main__":

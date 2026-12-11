@@ -77,6 +77,7 @@ Never commit or push from this workflow unless the user asks.
 | Code          | branch and commit in `<repo>` on the host                    |
 | Agent         | agent path, config file, and its sampling settings           |
 | Model         | model, vLLM image, `max_model_len`, Modal GPU, served models |
+| Cost          | `gpu_hourly_usd` of `[modal]`, or none, and the cost basis   |
 | Tasks         | manifest, task count, domains                                |
 | Environment   | Docker provider, `--num-envs`, headless, proxy, resolution   |
 | Limits        | `--max-steps`, `--sleep-after-execution`                     |
@@ -162,6 +163,7 @@ mkdir -p .artifacts/experiments
 setsid nohup <uv> run python scripts/benchmark.py \
   --agent-path agents.qwen3vl.Qwen3VLAgent --agent-config config/agent-qwen3vl.toml \
   --tasks evaluation_examples/small.json --num-envs <envs> --headless \
+  --inference-backend modal \
   --experiment-name <name> --experiment-tags agent=qwen3vl task_set=small \
   > .artifacts/experiments/<name>.log 2>&1 < /dev/null &
 echo "pid $!"; sleep 15; tail -3 .artifacts/experiments/<name>.log' < "$S/inference_key"
@@ -172,6 +174,12 @@ For CUWM, also export `IMAGE_BASE_URL` and read the key a second time into
 `(cat "$S/inference_key"; cat "$S/inference_key") | ssh ...`. Use
 `agents.qwen3vl_cuwm.Qwen3VLCUWMAgent` with `config/agent-qwen3vl-cuwm.toml`.
 CUWM with Qwen3-VL-8B has not been run live yet, so smoke test it first.
+
+`--inference-backend modal` records the Modal GPU of each server in
+`experiment.json`, so `summary.json` reports GPU busy time and, when `[modal]`
+sets `gpu_hourly_usd`, an estimated cost. Keep `config/inference-server.toml`
+identical on both machines, because the launcher reads it here and the
+benchmark records it there.
 
 The first log line names the experiment folder:
 `.artifacts/experiments/benchmark_<agent path>_<name>_<UTC timestamp>`.
@@ -249,20 +257,24 @@ the table in the machine reference:
 
 Report only measured values, never invented ones.
 
-1. Experiment folder, with both the host and local paths.
-2. Metrics from `summary.json`: `average_score`, `num_completed`, `num_failed`,
-   `num_missing`, `average_steps`, `minimum_steps`. If a resume ran, give the
-   first pass numbers too.
-3. A per-domain table computed with polars from the local `summary.json`:
-   tasks, sum of scores, and tasks that hit the step limit.
-4. Each failed or missing task with a one-line error, classified as
-   infrastructure or agent, and what the resume changed.
-5. Wall-clock times: Modal launch to ready, benchmark start to end, and Modal
-   app uptime.
-6. Lowest available memory on the host, with its sampling interval.
-7. Confirmations: Modal app stopped, key not on the host, local key deleted, no
-   containers left.
-8. Observed anomalies, such as repeated identical actions or early `DONE` with
-   score 0, from `spans.jsonl`. Keep observations separate from explanations.
-9. The single-sample caveat, and a comparison against the baseline in the
-   machine reference when the setup matches.
+01. Experiment folder, with both the host and local paths.
+02. Metrics from `summary.json`: `average_score`, `num_completed`, `num_failed`,
+    `num_missing`, `average_steps`, `minimum_steps`. If a resume ran, give the
+    first pass numbers too.
+03. A per-domain table computed with polars from the local `summary.json`:
+    tasks, sum of scores, and tasks that hit the step limit.
+04. Each failed or missing task with a one-line error, classified as
+    infrastructure or agent, and what the resume changed.
+05. Wall-clock times: Modal launch to ready, benchmark start to end, and Modal
+    app uptime.
+06. Model usage and cost from `summary.json`: `model_usage` requests, request
+    seconds, and tokens per role, and `gpu_usage` busy seconds per server with
+    `estimated_cost_usd` when a rate is set. State that the estimate is a lower
+    bound from request intervals, and compare it with the Modal app uptime.
+07. Lowest available memory on the host, with its sampling interval.
+08. Confirmations: Modal app stopped, key not on the host, local key deleted, no
+    containers left.
+09. Observed anomalies, such as repeated identical actions or early `DONE` with
+    score 0, from `spans.jsonl`. Keep observations separate from explanations.
+10. The single-sample caveat, and a comparison against the baseline in the
+    machine reference when the setup matches.

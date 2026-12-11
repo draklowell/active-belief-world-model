@@ -77,7 +77,9 @@ start of the next `predict`, when `s(t+1)` is available:
 
 `reset` clears the belief and the pending transition. The step trace in the experiment log
 gains `belief`, the belief used for the step, and `belief_update`, the raw responses and, in
-EVU mode, the verification.
+EVU mode, the verification. Every step also records b_t as a `belief` span in `spans.jsonl`,
+with the tracker `mode`, `step`, `claims`, and `text` as outputs, and the tracker's model
+requests as `chat_completion` spans with the `belief` role nested inside it.
 
 ## Modes
 

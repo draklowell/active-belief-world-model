@@ -8,6 +8,7 @@ from belief import config as belief_config
 from belief.config import build_belief_tracker, load_belief_config
 from belief.state import BeliefState, Claim, Evidence
 from belief.tracker import BeliefTracker, ExecutedTransition, parse_json_response
+from experiment_log import ModelRole
 from world_models.backends.openai_text import OpenAITextModel
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -241,7 +242,7 @@ def test_belief_configuration_requires_mode_and_model(
 
 
 def test_build_belief_tracker_passes_client_options(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pass every option except the mode to the text client, such as a LoRA adapter name."""
+    """Pass every option except the mode to the text client, recording the belief role."""
     received: list[dict] = []
 
     def build_client(**options: object) -> RecordingTextModel:
@@ -254,4 +255,4 @@ def test_build_belief_tracker_passes_client_options(monkeypatch: pytest.MonkeyPa
         {"mode": "freeform", "model": "qwen3-vl-belief", "max_tokens": 64}
     )
     assert tracker.mode == "freeform"
-    assert received == [{"model": "qwen3-vl-belief", "max_tokens": 64}]
+    assert received == [{"model": "qwen3-vl-belief", "max_tokens": 64, "role": ModelRole.BELIEF}]

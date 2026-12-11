@@ -89,6 +89,8 @@ def args(tmp_path: Path) -> argparse.Namespace:
         experiment_name=None,
         experiment_tags=[],
         output_dir=tmp_path / "experiments",
+        inference_backend=None,
+        inference_config=Path("config/inference-server.toml"),
         resume=None,
     )
 
@@ -541,6 +543,91 @@ def test_main_resume_rejects_changed_run(
     with pytest.raises(ValueError, match="settings differ"):
         benchmark.main()
     executor_class.assert_not_called()
+
+
+def test_main_records_the_inference_deployment_and_its_gpu_usage(
+    args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Record the backend and GPUs in experiment.json and price the GPU time in the summary."""
+    write_task_files(args, ["a"])
+    args.inference_backend = "modal"
+    args.inference_config = args.tasks.parent / "inference-server.toml"
+    args.inference_config.write_text(
+        Path("config/inference-server.toml")
+        .read_text()
+        .replace("[modal]\n", "[modal]\ngpu_hourly_usd = 1.95\n")
+    )
+    monkeypatch.setattr(benchmark, "parse_args", lambda: args)
+    executor_class = MagicMock()
+    monkeypatch.setattr(benchmark, "ProcessPoolExecutor", executor_class)
+    benchmark.main()
+    (experiment_root,) = args.output_dir.iterdir()
+    metadata = json.loads((experiment_root / "experiment.json").read_text(encoding="utf-8"))
+    inference = metadata["inference"]
+    assert (inference["backend"], inference["gpu_hourly_usd"]) == ("modal", 1.95)
+    assert {name: server["gpu"] for name, server in inference["servers"].items()} == {
+        "vlm": "L40S",
+        "diffusion": "L40S",
+    }
+    gpu_usage = read_summary(experiment_root)["gpu_usage"]
+    assert gpu_usage["estimated_cost_usd"] == 0.0
+    assert gpu_usage["is_lower_bound"] is True
+
+
+def test_main_without_inference_backend_estimates_no_gpu_usage(
+    args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Record an unknown deployment and leave the GPU estimate out of the summary."""
+    write_task_files(args, ["a"])
+    monkeypatch.setattr(benchmark, "parse_args", lambda: args)
+    monkeypatch.setattr(benchmark, "ProcessPoolExecutor", MagicMock())
+    benchmark.main()
+    (experiment_root,) = args.output_dir.iterdir()
+    metadata = json.loads((experiment_root / "experiment.json").read_text(encoding="utf-8"))
+    assert metadata["inference"] is None
+    summary = read_summary(experiment_root)
+    assert summary["model_usage"]["requests"] == 0
+    assert "gpu_usage" not in summary
+
+
+def test_main_resumes_an_experiment_recorded_before_inference_metadata(
+    args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resume older experiments whose experiment.json has no inference deployment."""
+    write_task_files(args, ["a"])
+    monkeypatch.setattr(benchmark, "parse_args", lambda: args)
+    executor_class = MagicMock()
+    monkeypatch.setattr(benchmark, "ProcessPoolExecutor", executor_class)
+    benchmark.main()
+    (experiment_root,) = args.output_dir.iterdir()
+    metadata_path = experiment_root / "experiment.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    del metadata["inference"]
+    metadata_path.write_text(json.dumps(metadata))
+
+    args.resume = experiment_root
+    executor = executor_class.return_value.__enter__.return_value
+    executor.reset_mock()
+    benchmark.main()
+    (submission,) = executor.submit.call_args_list
+    assert [task_id for _, task_id, _ in submission.args[4]] == ["a"]
+
+
+def test_main_resume_rejects_changed_inference_backend(
+    args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse to resume on a deployment that would change the GPU estimate."""
+    write_task_files(args, ["a"])
+    args.inference_backend = "modal"
+    monkeypatch.setattr(benchmark, "parse_args", lambda: args)
+    monkeypatch.setattr(benchmark, "ProcessPoolExecutor", MagicMock())
+    benchmark.main()
+    (experiment_root,) = args.output_dir.iterdir()
+
+    args.resume = experiment_root
+    args.inference_backend = "vastai"
+    with pytest.raises(ValueError, match="inference differ"):
+        benchmark.main()
 
 
 def test_main_skips_environment_for_empty_manifest(

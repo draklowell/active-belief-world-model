@@ -93,27 +93,45 @@ option, because the image client names its adapter in each request. Vast.ai spli
 environment values on whitespace, so it accepts only one LoRA module. The
 [belief README](../belief/README.md#raw-models-and-lora-adapters) describes both setups.
 
-| Table      | Key                | Default                                                                | Purpose                                            |
-| ---------- | ------------------ | ---------------------------------------------------------------------- | -------------------------------------------------- |
-| `[kaggle]` | `accelerator`      | `NvidiaTeslaT4`                                                        | Kaggle machine shape (two T4 GPUs)                 |
-|            | `hostname`         | `inference-server`                                                     | Tailscale hostname                                 |
-|            | `models`           | `["vlm"]`                                                              | T4 GPUs lack bfloat16 and the memory for FLUX.2    |
-| `[colab]`  | `accelerator`      | `gpu/h100`                                                             | `colab run` accelerator                            |
-|            | `hostname`         | `inference-server`                                                     | Tailscale hostname                                 |
-|            | `models`           | `["vlm", "diffusion"]`                                                 | Served models                                      |
-| `[vastai]` | `image`            | `ghcr.io/draklowell/active-belief-world-model/inference-server:latest` | Inference server image                             |
-|            | `gpu`              | `RTX_PRO_6000_WS`                                                      | Vast.ai `gpu_name`                                 |
-|            | `num_gpus`         | `1`                                                                    | GPUs per instance                                  |
-|            | `disk`             | `100`                                                                  | Disk in GB for the image and weights               |
-|            | `min_cuda_version` | `13.0`                                                                 | Lowest host CUDA version, as required by the image |
-|            | `models`           | `["vlm", "diffusion"]`                                                 | Served models                                      |
-| `[modal]`  | `app_name`         | `abwm-inference-server`                                                | Modal App name, part of both server URLs           |
-|            | `vlm_gpu`          | `L40S`                                                                 | GPU of the VLM server                              |
-|            | `diffusion_gpu`    | `L40S`                                                                 | GPU of the diffusion server                        |
-|            | `scaledown_window` | `900`                                                                  | Idle seconds before a container scales down        |
-|            | `startup_timeout`  | `1200`                                                                 | Seconds allowed for a container to start           |
-|            | `max_containers`   | `1`                                                                    | Containers per server; raise for parallel runs     |
-|            | `models`           | `["vlm", "diffusion"]`                                                 | Servers reported and kept warm by the launcher     |
+| Table      | Key                | Default                                                                | Purpose                                             |
+| ---------- | ------------------ | ---------------------------------------------------------------------- | --------------------------------------------------- |
+| `[kaggle]` | `accelerator`      | `NvidiaTeslaT4`                                                        | Kaggle machine shape (two T4 GPUs)                  |
+|            | `hostname`         | `inference-server`                                                     | Tailscale hostname                                  |
+|            | `models`           | `["vlm"]`                                                              | T4 GPUs lack bfloat16 and the memory for FLUX.2     |
+| `[colab]`  | `accelerator`      | `gpu/h100`                                                             | `colab run` accelerator                             |
+|            | `hostname`         | `inference-server`                                                     | Tailscale hostname                                  |
+|            | `models`           | `["vlm", "diffusion"]`                                                 | Served models                                       |
+| `[vastai]` | `image`            | `ghcr.io/draklowell/active-belief-world-model/inference-server:latest` | Inference server image                              |
+|            | `gpu`              | `RTX_PRO_6000_WS`                                                      | Vast.ai `gpu_name`                                  |
+|            | `num_gpus`         | `1`                                                                    | GPUs per instance                                   |
+|            | `disk`             | `100`                                                                  | Disk in GB for the image and weights                |
+|            | `min_cuda_version` | `13.0`                                                                 | Lowest host CUDA version, as required by the image  |
+|            | `models`           | `["vlm", "diffusion"]`                                                 | Served models                                       |
+| `[modal]`  | `app_name`         | `abwm-inference-server`                                                | Modal App name, part of both server URLs            |
+|            | `vlm_gpu`          | `L40S`                                                                 | GPU of the VLM server                               |
+|            | `diffusion_gpu`    | `L40S`                                                                 | GPU of the diffusion server                         |
+|            | `scaledown_window` | `900`                                                                  | Idle seconds before a container scales down         |
+|            | `startup_timeout`  | `1200`                                                                 | Seconds allowed for a container to start            |
+|            | `max_containers`   | `1`                                                                    | Containers per server; raise for parallel runs      |
+|            | `models`           | `["vlm", "diffusion"]`                                                 | Servers reported and kept warm by the launcher      |
+| any        | `gpu_hourly_usd`   | omitted                                                                | USD per hour of one serving instance, for estimates |
+
+### GPU cost estimate
+
+`gpu_hourly_usd` is optional in every backend table and holds no secret. It is the price of
+one serving instance per hour: one Modal container per server, or the one Kaggle, Colab, or
+Vast.ai machine that serves every model (Vast.ai's `dph_total`). With `--inference-backend`,
+`scripts/benchmark.py` records the backend, each server's GPU, and the rate in
+`experiment.json`, and `summary.json` then reports `gpu_usage` with an `estimated_cost_usd`.
+Without a rate, the summary reports GPU busy time and no dollar figure.
+
+The estimate is a lower bound, computed from the experiment's own model request spans: the
+busy time of an instance is the union of its successful request intervals, so concurrent
+requests from parallel environments count once. Server uptime is not used, because the
+launcher does not observe it: Modal starts containers on demand and scales them down after
+`scaledown_window` inside Modal, and the launcher usually runs on another machine than the
+benchmark. Idle, cold-start, and scale-down time are therefore not counted. The launcher's
+`--gpu` override is not seen; set the GPU in the TOML to keep the recorded GPU exact.
 
 ### GPUs
 

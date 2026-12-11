@@ -13,6 +13,7 @@ BACKENDS = ("kaggle", "colab", "vastai", "modal")
 MODEL_PORTS = {"vlm": 8000, "diffusion": 8001}
 CLIENT_URL_VARIABLES = {"vlm": "OPENAI_BASE_URL", "diffusion": "IMAGE_BASE_URL"}
 ENVIRONMENT_PREFIXES = {"vlm": "VLM", "diffusion": "DIFFUSION"}
+SERVER_ROLES = {"vlm": ["policy", "cuwm_text", "belief"], "diffusion": ["cuwm_image"]}
 
 
 def load_server_settings(path: str | Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
@@ -37,6 +38,9 @@ def load_server_settings(path: str | Path = DEFAULT_CONFIG_PATH) -> dict[str, An
             raise ValueError(f"Inference server configuration requires {name}.model.")
     for backend in BACKENDS:
         validate_models(settings[backend].get("models", []))
+        rate = settings[backend].get("gpu_hourly_usd", 0)
+        if isinstance(rate, bool) or not isinstance(rate, int | float) or rate < 0:
+            raise ValueError(f"{backend}.gpu_hourly_usd must be a nonnegative number.")
     return settings
 
 
@@ -52,6 +56,51 @@ def validate_models(models: list[str]) -> list[str]:
     if not models or len(set(models)) != len(models) or not set(models) <= set(MODEL_NAMES):
         raise ValueError(f"models must list {' and/or '.join(MODEL_NAMES)}, not {models}.")
     return [name for name in MODEL_NAMES if name in models]
+
+
+def describe_deployment(settings: dict[str, Any], backend: str) -> dict[str, Any]:
+    """Describe the served models of a backend and the GPU instances that serve them.
+
+    Modal runs each model in its own container, so each server is its own instance. Kaggle,
+    Colab, and Vast.ai serve every model on one machine, the backend's single instance. The
+    description reflects the TOML only: launcher overrides such as `--gpu` are not seen.
+
+    Args:
+        settings: Configuration from `load_server_settings`.
+        backend: Backend that serves the models, one of `BACKENDS`.
+
+    Returns:
+        Mapping with `backend`, the server `image`, `gpu_hourly_usd` when configured, and
+        `servers` mapping each served model to its `model`, `served_model_name`, the request
+        `roles` its clients send, its `instance`, and the `gpu`, with `num_gpus` on Vast.ai.
+    """
+    backend_settings = settings[backend]
+    servers = {}
+    for name in validate_models(backend_settings["models"]):
+        model_settings = settings[name]
+        server = {
+            "model": model_settings["model"],
+            "served_model_name": model_settings.get("served_model_name", model_settings["model"]),
+            "roles": SERVER_ROLES[name],
+        }
+        match backend:
+            case "modal":
+                server |= {"instance": name, "gpu": backend_settings[f"{name}_gpu"]}
+            case "vastai":
+                server |= {
+                    "instance": backend,
+                    "gpu": backend_settings["gpu"],
+                    "num_gpus": backend_settings["num_gpus"],
+                }
+            case _:
+                server |= {"instance": backend, "gpu": backend_settings["accelerator"]}
+        servers[name] = server
+    rate = backend_settings.get("gpu_hourly_usd")
+    return (
+        {"backend": backend, "image": backend_settings.get("image", settings["image"])}
+        | ({} if rate is None else {"gpu_hourly_usd": rate})
+        | {"servers": servers}
+    )
 
 
 def format_environment_value(value: Any) -> str:
