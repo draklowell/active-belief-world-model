@@ -219,12 +219,14 @@ class DataSettings(ConfigTable):
         image_root: Directory against which relative screenshot paths are resolved.
         train_quality: Label-quality criteria for training samples.
         eval_quality: Label-quality criteria for validation and test samples.
+        dataset_version: Version recorded by the staged training archive.
     """
 
     dataset_dir: Path
     image_root: Path
     train_quality: QualityFilter = QualityFilter()
     eval_quality: QualityFilter = QualityFilter()
+    dataset_version: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class LoraSettings(ConfigTable):
@@ -281,6 +283,9 @@ class RuntimeSettings(ConfigTable):
         seed: Seed of initialization, data order, dropout, and sampling.
         report_to: Additional tracking integrations, such as `tensorboard`; metrics are always
             written to the run directory.
+        max_runtime_seconds: Wall-clock limit before requesting a final checkpoint.
+        profile_warmup_steps: Optimizer steps excluded from steady-state estimates.
+        colab_units_per_hour: User-supplied consumption rate for the current GPU.
     """
 
     precision: Literal["bf16", "fp16", "fp32"] = "bf16"
@@ -289,6 +294,9 @@ class RuntimeSettings(ConfigTable):
     pin_memory: bool = True
     seed: int = 2026
     report_to: list[str] = []
+    max_runtime_seconds: float | None = Field(default=None, gt=0)
+    profile_warmup_steps: int = Field(default=2, ge=0)
+    colab_units_per_hour: float | None = Field(default=None, gt=0)
 
 
 class OutputSettings(ConfigTable):
@@ -300,6 +308,8 @@ class OutputSettings(ConfigTable):
         logging_steps: Optimizer steps between metric records.
         save_steps: Optimizer steps between resumable checkpoints.
         save_total_limit: Number of most recent resumable checkpoints kept, or all when unset.
+        persistent_dir: Optional mounted storage root for complete checkpoints and artifacts.
+        checkpoint_interval_seconds: Optional wall-clock checkpoint cadence.
     """
 
     output_dir: Path
@@ -307,6 +317,8 @@ class OutputSettings(ConfigTable):
     logging_steps: int = Field(default=10, gt=0)
     save_steps: int = Field(default=200, gt=0)
     save_total_limit: int | None = Field(default=3, gt=0)
+    persistent_dir: Path | None = None
+    checkpoint_interval_seconds: float | None = Field(default=900, gt=0)
 
 
 class TextualModelSettings(ConfigTable):
@@ -411,28 +423,29 @@ class TextualTrainingConfig(ConfigTable):
 
 
 class VisualModelSettings(ConfigTable):
-    """Mage-Flow-Edit checkpoint, prompt format, and screenshot geometry of the visual model.
+    """FLUX.2-klein training and inference checkpoints and paired screenshot geometry.
 
     Attributes:
-        model_id: Hugging Face repository or local directory in the Mage-Flow diffusers-style
-            layout with `model_index.json`, `transformer/`, `vae/`, `scheduler/`, and
-            `text_encoder/`.
+        model_id: Hugging Face repository or local directory of the undistilled checkpoint.
         revision: Commit hash or tag of the repository; ignored for local directories.
+        inference_model_id: Distilled inference checkpoint receiving the adapter.
+        inference_revision: Exact revision of the distilled checkpoint.
         prompt_set: CUWM prompt template directory providing `image_preservation.j2`.
         max_size: Longest-side cap applied to both screenshots, mirroring the image client's
             `max_size`, or None to keep the source resolution.
         padding_multiple: White right and bottom padding alignment, mirroring the image
             client's `padding_multiple`; a multiple of the 16-pixel VAE downsampling factor.
-        vl_condition_long_edge: Longest side of the screenshot copy given to the Qwen3-VL
-            condition encoder, as in the official editing pipeline.
+        max_sequence_length: Token budget of the frozen Qwen3 instruction encoder.
     """
 
     model_id: str
     revision: str
+    inference_model_id: str
+    inference_revision: str
     prompt_set: str = "cuwm-qwen3vl"
-    max_size: int | None = Field(default=1344, gt=0)
+    max_size: int | None = Field(default=1360, gt=0)
     padding_multiple: int = Field(default=16, gt=0, multiple_of=16)
-    vl_condition_long_edge: int = Field(default=384, gt=0)
+    max_sequence_length: int = Field(default=512, gt=0, le=512)
 
     @field_validator("prompt_set")
     @classmethod
@@ -453,28 +466,21 @@ class VisualModelSettings(ConfigTable):
 
 
 class FlowMatchingSettings(ConfigTable):
-    """Noise-level distribution of the rectified-flow training objective.
-
-    A base value u in (0, 1) is drawn uniformly or from a logit-normal distribution and
-    mapped to the noise level sigma = shift * u / (1 + (shift - 1) * u), the static time shift
-    of the Mage-Flow scheduler. The released checkpoints do not document their training
-    distribution, so these settings are an explicit assumption.
+    """Index sampling distribution of the FLUX.2 flow-matching scheduler.
 
     Attributes:
-        timestep_sampling: Distribution of the base value u.
+        timestep_sampling: Distribution of the index before scaling to scheduler length.
         logit_mean: Mean of the normal variable whose sigmoid is u for `logit_normal`.
         logit_std: Standard deviation of that normal variable.
-        shift: Static time shift; 6.0 matches the released scheduler configuration.
     """
 
     timestep_sampling: Literal["uniform", "logit_normal"] = "uniform"
     logit_mean: float = 0.0
     logit_std: float = Field(default=1.0, gt=0.0)
-    shift: float = Field(default=6.0, gt=0.0)
 
 
 class LatentCacheSettings(ConfigTable):
-    """Optional disk cache of frozen VAE moments and condition-encoder embeddings.
+    """Optional disk cache of frozen VAE latent modes and instruction embeddings.
 
     Attributes:
         enabled: Precompute frozen encodings once and train without loading the encoders on
@@ -516,9 +522,9 @@ class VisualEvaluationSettings(ConfigTable):
     eval_steps: int = Field(default=500, gt=0)
     max_eval_samples: int | None = Field(default=64, gt=0)
     validation_sigmas: list[float] = [0.25, 0.5, 0.75, 0.9]
-    generation_samples: int = Field(default=8, ge=0)
-    sampling_steps: int = Field(default=30, gt=0)
-    guidance_scale: float = Field(default=5.0, ge=1.0)
+    generation_samples: int = Field(default=4, ge=0)
+    sampling_steps: int = Field(default=4, gt=0)
+    guidance_scale: float = Field(default=1.0, ge=1.0)
     generation_seed: int = 2026
     change_threshold: float = Field(default=0.03, ge=0.0, lt=1.0)
 
@@ -539,7 +545,7 @@ class VisualEvaluationSettings(ConfigTable):
 
 
 class VisualTrainingConfig(ConfigTable):
-    """Complete configuration of Mage-Flow-Edit LoRA flow-matching fine-tuning.
+    """Complete configuration of FLUX.2-klein paired editing LoRA fine-tuning.
 
     Attributes:
         model: Base checkpoint, prompt format, and screenshot geometry.
@@ -565,11 +571,7 @@ class VisualTrainingConfig(ConfigTable):
 
     @model_validator(mode="after")
     def check_runtime_support(self) -> VisualTrainingConfig:
-        """Require one transition per forward pass and bfloat16 computation.
-
-        Mage-Flow numbers the RoPE frame of every image in a packed sequence consecutively, so
-        packing several transitions would give later samples reference frames never seen in
-        single-sample editing. The official loader casts all components to bfloat16.
+        """Require a single variable-size edit pair and the verified precision path.
 
         Returns:
             The validated configuration.
@@ -580,7 +582,7 @@ class VisualTrainingConfig(ConfigTable):
                 "gradient_accumulation_steps to increase the effective batch size."
             )
         if self.runtime.precision != "bf16":
-            raise ValueError("The Mage-Flow loader runs in bfloat16; set precision = 'bf16'.")
+            raise ValueError("The FLUX.2 visual pipeline requires precision = 'bf16' (bfloat16).")
         return self
 
 

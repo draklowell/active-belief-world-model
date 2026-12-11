@@ -1,101 +1,58 @@
 # CUWM LoRA training
 
-This package fine-tunes the two CUWM stages independently with LoRA:
+Train the textual transition predictor and visual editor independently. The
+trainers reuse the CUWM prompt renderers and keep the agent policy frozen.
 
-1. The textual state transition model, Qwen3-VL, learns to predict the annotated
-   transition description from the current screenshot and a candidate action.
-2. The visual state realization model, Mage-Flow-Edit, learns to render the next
-   screenshot from the current screenshot and the annotated transition.
+## Checkpoints
 
-Both trainers read one shared, versioned transition dataset and are independent at
-runtime: neither loads the other model. The package is separate from the agent pipeline
-and the inference API clients. It reuses the CUWM prompt renderers in
-`world_models/cuwm.py`, so training prompts are the inference prompts.
+The current repository serves Qwen3-VL-8B-Instruct under `qwen3-vl` and
+FLUX.2-klein-4B under `flux2-klein` on vLLM-Omni 0.30.0. The checked-in
+frozen launcher selects repositories by name. Training and handoff record the
+exact revisions below.
 
-**Status.** The code is implemented but has not been run with models. No model weights
-were downloaded, and no training, evaluation, or GPU inference was executed. The data
-pipeline, configuration validation, label masking, image geometry, metrics, cache keys,
-and run metadata are covered by CPU unit tests. Everything that touches torch,
-transformers, PEFT, Accelerate, diffusers, or `mage_flow` is runtime-unverified. See
-[Verification status](#verification-status).
+| Stage   | Training checkpoint                                                               | Inference checkpoint                                                         |
+| ------- | --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Textual | `Qwen/Qwen3-VL-8B-Instruct@0c351dd01ed87e9c1b53cbc748cba10e6187ff3b`              | Same revision                                                                |
+| Visual  | `black-forest-labs/FLUX.2-klein-base-4B@a3b4f4849157f664bdbc776fd7453c2783562f4d` | `black-forest-labs/FLUX.2-klein-4B@e7b7dc27f91deacad38e78976d1f2b499d76a294` |
 
-## Layout
+The visual trainer follows the upstream Klein paired editing objective. The
+base and distilled transformers share their module layout. The effect of the
+adapter on production four-step outputs still requires a GPU check.
 
-| Module                                | Responsibility                                                                    |
-| ------------------------------------- | --------------------------------------------------------------------------------- |
-| `config.py`                           | TOML schemas for data preparation and both trainers (pydantic, unknown keys fail) |
-| `sources.py`                          | Source adapters: AgentNet trajectories with a label table, or canonical records   |
-| `manifest.py`                         | Canonical schema, validation, report, quality filters, split selection            |
-| `splits.py`                           | Deterministic trajectory-level splits and evaluation subsets                      |
-| `preparation.py`                      | Writes the manifest, splits, validation report, and dataset metadata              |
-| `selection.py`                        | Stage-specific sample selection, shared by trainers and `--check-config`          |
-| `transition_text.py`, `sequences.py`  | Inference-aligned chat messages and completion-only labels                        |
-| `images.py`, `metrics.py`             | Screenshot geometry and reconstruction metrics                                    |
-| `flow_matching.py`, `latent_cache.py` | Noise-level sampling and latent cache keys                                        |
-| `runs.py`, `prompt_templates.py`      | Run directories, metadata, fingerprints, resumption checks                        |
-| `textual.py`                          | Qwen3-VL dataset, collator, LoRA, Trainer, evaluation, merging                    |
-| `visual.py`                           | Mage-Flow-Edit encodings, flow-matching loss, Accelerate loop, evaluation, export |
+- [Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct)
+- [FLUX.2-klein-base-4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4B)
+- [Diffusers Klein paired trainer](https://github.com/huggingface/diffusers/blob/v0.40.0/examples/dreambooth/train_dreambooth_lora_flux2_klein_img2img.py)
+- [vLLM-Omni 0.30.0 FLUX.2 Klein](https://docs.vllm.ai/projects/vllm-omni/en/v0.30.0/api/vllm_omni/diffusion/models/flux2_klein/)
 
-Entry points live in `scripts/`: `prepare_transitions.py`, `train_textual.py`,
-`train_visual.py`, `evaluate_textual.py`, `evaluate_visual.py`, and `export_adapter.py`.
-Configurations live in `config/training/`.
+## Environments
 
-## Training environment
+Use Python 3.14 and `uv sync --locked --group training` for local data preparation
+and tests. Linux repository installs use CPU PyTorch by default.
 
-The optional `training` dependency group in `pyproject.toml` holds the training stack and
-is locked in `uv.lock`; the default environment does not install it. Install it with:
+Colab uses a separate training-only lock with binary wheels. It uses Python
+3.14.8, PyTorch 2.11.0 and torchvision 0.26.0 from the CUDA 12.8 index,
+Transformers 5.5.4, PEFT 0.22.0, Accelerate 1.16.0, bitsandbytes 0.50.2,
+Diffusers 0.40.0, and safetensors 0.8.0. NumPy and Pillow in this lock use Python
+3.14 wheels. The main environment keeps the OSWorld evaluator's dependency bounds.
 
 ```bash
-uv sync --group training
+uv python install 3.14.8
+uv venv --python 3.14.8 /content/cuwm-uv
+uv pip sync --python /content/cuwm-uv/bin/python --torch-backend cu128 \
+  --only-binary :all: config/training/colab-requirements.lock
+export PYTHONPATH="$PWD/src"
+cuwm() { uv run --no-project --python /content/cuwm-uv/bin/python python "$@"; }
 ```
 
-| Package        | Locked version | Why                                                                 |
-| -------------- | -------------- | ------------------------------------------------------------------- |
-| `transformers` | 5.5.4          | Qwen3-VL and the Mage-Flow condition encoder (`<5.6` for mage-flow) |
-| `peft`         | 0.22.0         | LoRA adapters                                                       |
-| `accelerate`   | 1.16.0         | Distributed and mixed-precision training                            |
-| `diffusers`    | 0.40.0         | Flow-matching scheduler and learning-rate schedules                 |
-| `mage-flow`    | 0.1.0          | Official Mage-Flow model code, Git commit `ebe8581c`                |
-| `safetensors`  | 0.8.0          | Adapter and cache serialization                                     |
-| `einops`       | 0.8.2          | Latent token reshaping                                              |
-| `scikit-image` | 0.26.0         | SSIM                                                                |
-| `bitsandbytes` | 0.50.2         | Optional QLoRA, Linux only                                          |
-
-Adding the group changed no previously locked version; `huggingface_hub` stays at
-1.27.0, which is why transformers stays below 5.18 and diffusers below 0.41. `mage-flow`
-also pulls in `gradio`, which its package declares for its demo app.
-
-Requirements and open points:
-
-- uv 0.13.0 or newer, as required by `[tool.uv]`.
-- The official Mage-Flow loader needs `flash-attn==2.8.3`, built against the installed
-  torch with build isolation disabled. It is not part of the group, and a build on
-  Python 3.14 is unverified.
-- **CUDA torch is not configured yet.** On Linux the project resolves torch from the
-  CPU-only PyTorch index. A permanent setup needs torch moved out of the base
-  dependencies into conflicting `cpu` and `cuda` groups with group-scoped
-  `[tool.uv.sources]`, or a separate uv project; keeping torch in the base dependencies
-  with an extra CUDA source fails with conflicting indexes. torch 2.14.1 has Python 3.14
-  wheels on the `cu126`, `cu130`, and `cu132` indexes; choose the one that matches the
-  GPU host's driver.
-- numpy 1.26.4 and Pillow 11.0.0 have no Python 3.14 wheels and build from source; see
-  [dependency compatibility](../../docs/dependency-compatibility.md).
-- transformers 5.5 supports every Trainer argument and Qwen3-VL input used here
-  (`warmup_steps` as a ratio, `mm_token_type_ids`), checked in its source.
-
-Until the CUDA layout is decided, a GPU host can replace the resolved CPU wheels inside
-the synchronized environment and then avoid re-synchronization:
+The lock was resolved for Linux x86-64 with wheels only. Run preflight on
+the target GPU before loading model weights. It executes a CUDA forward and
+backward probe and checks the requested precision, optional quantization,
+host capacity and checkpoint storage. The trainers require CUDA.
 
 ```bash
-uv sync --locked --group training
-uv pip install --reinstall "torch==2.14.1" "torchvision==0.29.1" \
-  --index-url https://download.pytorch.org/whl/cu130
-uv pip install --no-build-isolation "flash-attn==2.8.3"
-uv run --no-sync python scripts/train_textual.py --config config/training/textual.toml --check-config
+cuwm scripts/cuwm_training_preflight.py preflight textual --config /content/cuwm-textual.toml
+cuwm scripts/cuwm_training_preflight.py preflight visual --config /content/cuwm-visual.toml
 ```
-
-The CI lint job installs the group so that `ty check` resolves the training imports.
-Locally, the pre-commit `ty` hook needs `uv sync --group training` for the same reason.
 
 ## Dataset contract
 
@@ -240,286 +197,232 @@ The export supplies the split assignments for these manifests. Set `[data].image
 to `data/raw/cuwm` and `[data].dataset_dir` to the matching preparation output when
 configuring a trainer.
 
-## Textual model: Qwen3-VL LoRA SFT
+## Stage the dataset on Colab
 
-**Checkpoint.** The inference server serves `Qwen/Qwen3-VL-2B-Instruct` under the alias
-`qwen3-vl` (`config/server-qwen3vl.json`, vLLM 0.30.0). Training loads it with
-`Qwen3VLForConditionalGeneration` and `AutoProcessor` at the pinned revision
-`89644892e4d85e24eaac8bacfd4f463576704203`.
+The annotated export contains 3,310 transitions. Local verification decoded the
+9,079 unique referenced image paths and found no cross-split trajectory, image path,
+file hash, or exact RGB match. Missing frames account for the excluded records.
+Original labels and split assignments are preserved.
 
-**Prompt alignment.** Each example renders `<prompt_set>/textual_state_transition.j2`
-through `world_models.cuwm.render_transition_prompt` and builds the message structure of
-`OpenAITextModel`: an empty system message and one user message with the screenshot
-before the prompt. The official chat template renders it as
-`<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>PROMPT<|im_end|>\n<|im_start|>assistant\n`.
-The next screenshot and the annotation never enter the input. The default prompt set is
-`cuwm-qwen3vl`, used by the agent; `cuwm` additionally requires `app_name`.
-
-**Objective.** Completion-only causal language modeling. The full conversation is
-tokenized by the processor, and the completion is tokenized separately and must be the
-exact suffix of the example. System, user, image, and padding tokens receive label -100.
-The annotation and its `<|im_end|>` are supervised, because generation stops at
-`<|im_end|>`; the template newline after it is not. The official qwen-vl-finetune code
-also supervises that newline. Examples with an empty target, no end token, or vision
-tokens in the target fail. Examples longer than `max_sequence_length` fail instead of
-being truncated. A 1920x1080 screenshot is 2040 visual tokens with the processor
-defaults, which vLLM also uses, so the default limit is 4096. `--check-data` measures all
-lengths with the processor only.
-
-**Adapters.** LoRA on the 196 language-model projections
-(`model.language_model.layers.N.self_attn.{q,k,v,o}_proj` and `mlp.{gate,up,down}_proj`).
-The regular expression excludes the vision tower and the mergers, whose modules are also
-named `proj` and `linear_fc*`. The vision encoder, mergers, embeddings, and tied
-`lm_head` stay frozen. Defaults: rank 16, alpha 32, dropout 0.05, learning rate 1e-4,
-cosine schedule with 3% warmup, weight decay 0, effective batch 16, two epochs, gradient
-clipping 1.0. The CUWM paper used rank 32, alpha 32, learning rate 1e-4, and effective
-batch 16 for Qwen2.5-VL-7B; the smaller rank is a conservative choice for a small, noisy
-dataset and fits the vLLM default `--max-lora-rank 16`.
-
-**Efficiency.** bf16 autocast with float32 adapters, gradient checkpointing
-(non-reentrant), SDPA or FlashAttention 2, lazy screenshot loading in DataLoader workers,
-pinned memory, right padding, and optional QLoRA (`quantization = "nf4"`, vision tower and
-`lm_head` kept unquantized). The Hugging Face Trainer handles gradient accumulation,
-checkpointing, and distributed data parallelism.
+| Stage   | Train | Validation | Test | Usable |
+| ------- | ----: | ---------: | ---: | -----: |
+| Textual | 2,698 |         87 |  323 |  3,108 |
+| Visual  | 2,640 |         84 |  317 |  3,041 |
 
 ```bash
-uv run python scripts/train_textual.py --config config/training/textual.toml --check-config
-uv run python scripts/train_textual.py --config config/training/textual.toml --check-data
-uv run python scripts/train_textual.py --config config/training/textual.toml
-uv run python scripts/train_textual.py --config config/training/textual.toml --resume
-uv run accelerate launch --num_processes 4 scripts/train_textual.py --config config/training/textual.toml
+uv run python scripts/prepare_training_archive.py build \
+  --output .artifacts/cuwm-training/cuwm-transitions.tar
 ```
 
-`--check-config` validates the configuration, the data selection, a screenshot path, and
-prompt rendering without loading model weights or initializing CUDA.
-
-## Visual model: Mage-Flow-Edit LoRA
-
-**Checkpoint choice.** The deployed visual model is `microsoft/Mage-Flow-Edit-Turbo`,
-which was distilled from Mage-Flow-Edit with Decoupled DMD and an adversarial feature
-discriminator for four steps without guidance. Ordinary flow-matching fine-tuning
-optimizes a multi-step velocity field and does not preserve that distilled behavior, so
-the trainer starts from **Mage-Flow-Edit**, the non-distilled teacher that Turbo was
-initialized from (Mage-Flow-Edit-Base is the earlier editing checkpoint). All six
-Mage-Flow checkpoints share the transformer configuration and tensor names, so the adapter
-loads into Turbo structurally, but whether it transfers to four-step sampling must be
-measured with the evaluation script.
-
-**Checkpoint availability.** The official `huggingface.co/microsoft/Mage-Flow*`
-repositories return HTTP 401, and the weights were removed from the Microsoft collection.
-The default configuration uses the community mirror
-`mage-flow-community/Mage-Flow-Edit` at revision
-`fd7119d80fff2e5be21178edf2a93877955540b9`. All observed mirrors have identical file
-digests, which indicates byte copies of the release, but they cannot be checked against
-the official repository. Point `model_id` to a trusted local copy when available.
-
-**Model code.** There is no diffusers support and no official training code. The trainer
-uses the official `mage_flow` package at a pinned commit: `load_from_repo` loads the
-transformer, VAE, Qwen3-VL-4B condition encoder, and scheduler; `_encode_edits_packed`,
-`_preprocess_ref_image`, and `_resize_long_edge` reproduce the editing conditioning; and
-`generate_edits` performs evaluation sampling. The underscore helpers are private to that
-commit, so upgrading `mage_flow` requires reviewing them.
-
-**Objective, derived from the released sampler.** With target latent `x0` and Gaussian
-noise `e`, `x_sigma = (1 - sigma) * x0 + sigma * e`, and the transformer predicts the
-velocity `e - x0`; the Euler step `x + (sigma_next - sigma) * v` of the scheduler and the
-`c_out = -sigma` of stable-diffusion.cpp agree with this sign, which is opposite to the
-formula printed in the Mage paper. The transformer receives `sigma` in [0, 1]. The loss is
-the mean squared error on the target tokens only, in float32. Latents are the raw
-128-channel, 16x downsampled VAE latents without scaling or shift, sampled from the VAE
-posterior as the official encoder does. The source screenshot is encoded at the target
-size and concatenated after the noisy target tokens in one sequence, with RoPE frames 0
-and 1. The instruction is the CUWM image prompt with the ground-truth annotation
-(teacher forcing), embedded by the frozen Qwen3-VL-4B with the official editing template
-and the screenshot downscaled to a 384-pixel long edge.
-
-**Assumption.** The training noise-level distribution of the released checkpoints is
-unpublished. The default draws `u` uniformly and applies the scheduler's static shift
-`sigma = 6u / (1 + 5u)`, matching how inference allocates noise levels; `logit_normal`
-sampling and other shifts are configurable. Validation averages the loss over fixed noise
-levels, seeds, and posterior means, so it is comparable across evaluations.
-
-**One transition per forward pass.** Mage-Flow numbers RoPE frames across a packed
-sequence, so packing several transitions would give later samples frame indices never
-used in single-image editing. The effective batch comes from gradient accumulation.
-
-**Geometry.** Both screenshots are downscaled to `max_size` on the longest side with
-Lanczos resampling and padded with white on the right and bottom to `padding_multiple`,
-exactly like `StableDiffusionImageModel`. No flips, crops, rotations, or color changes are
-applied. Pairs of different sizes are excluded. The default `max_size = 1344` keeps about
-one megapixel per image, close to the 1,048,576 pixels used in the CUWM paper; set the
-same `max_size` in `[image_model]` of `config/cuwm.toml` so inference uses the trained
-geometry.
-
-**Adapters.** LoRA on the 144 transformer projections used by the CUWM paper for
-Qwen-Image-Edit, whose names Mage-Flow shares: `attn.{to_q,to_k,to_v,to_out.0}`,
-`attn.{add_q_proj,add_k_proj,add_v_proj,to_add_out}`, `img_mlp.net.2`, `txt_mlp.net.2`,
-`img_mod.1`, and `txt_mod.1` in all 12 blocks. The VAE, condition encoder, and base
-transformer stay frozen. Defaults follow the paper where it reports values: rank 32,
-alpha 32, learning rate 1e-4, weight decay 0.01, plus a 2% warmup and an effective batch
-of 8 for stability on noisy labels.
-
-**Efficiency.** bf16 weights and autocast with float32 adapters, the transformer's own
-non-reentrant gradient checkpointing, FlashAttention varlen kernels, lazy loading, and
-Accelerate for accumulation and data parallelism. The optional latent cache
-(`[cache] enabled = true`) stores VAE posterior moments of both screenshots and the
-condition embeddings as safetensors on disk, then releases the VAE and condition encoder
-from the accelerator. Cache keys combine the checkpoint revision, package versions,
-geometry, editing template, the rendered instruction (which contains the label), and both
-screenshot digests, so changed labels, prompts, images, or models never reuse stale
-entries. The encoders are frozen, so entries stay valid during training. At about one
-megapixel an entry is several megabytes; delete the cache directory to reclaim space.
+Copy the archive and its SHA-256 sidecar to your mounted Drive. Package version
+`1320d1c3d24628168e5cbc2b2633c522707fe65baadbafd062f39ebd6ff88ac6`
+was 5,506,703,360 bytes and built byte-identically twice. The bundle records
+both manifests and the split fingerprint.
 
 ```bash
-uv run python scripts/train_visual.py --config config/training/visual.toml --check-config
-uv run python scripts/train_visual.py --config config/training/visual.toml
-uv run python scripts/train_visual.py --config config/training/visual.toml --resume
-uv run accelerate launch --num_processes 4 scripts/train_visual.py --config config/training/visual.toml
+drive=/content/drive/MyDrive/cuwm
+digest=$(cut -d ' ' -f1 "$drive/cuwm-transitions.tar.sha256")
+cuwm scripts/prepare_training_archive.py stage \
+  --archive "$drive/cuwm-transitions.tar" --archive-sha256 "$digest" \
+  --destination /content/cuwm-data
+for stage in textual visual; do
+  cuwm scripts/configure_colab_training.py "$stage" --dataset /content/cuwm-data \
+    --persistent "$drive/runs" --runs /content/cuwm-runs \
+    --run-name "$stage-cuwm-r16" --output "/content/cuwm-$stage.toml"
+done
 ```
 
-## Runs, checkpoints, and resumption
+## Textual training
 
-Each run uses `output_dir/run_name/`:
+The chat template receives the current screenshot, candidate action and GUI
+action description. Only assistant completion tokens and the end-of-turn
+token contribute to the loss. The model retains the full context, including
+image positions. Computing logits only at supervised positions reduces the
+memory cost of the language head. The vision tower and pretrained weights
+stay frozen. The pinned processor checks found a maximum of 5,146 tokens,
+including the image tokens, and a maximum completion length of 478. The
+default maximum sequence length is 6,144. Longer examples fail without
+truncating the supervision.
 
-| Path                        | Content                                                                                                                                                                            |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `run.json`                  | Base model and revision, LoRA settings, resolved configuration, dataset, split, and selection fingerprints, prompt template fingerprint, package versions, Git commit, resumptions |
-| `metrics.jsonl`             | Training loss, learning rate, gradient norm, throughput, peak GPU memory, validation loss                                                                                          |
-| `checkpoints/checkpoint-N/` | Resumable state: adapter weights, optimizer, scheduler, step, random states                                                                                                        |
-| `adapter/`                  | Final lightweight adapter (`adapter_model.safetensors`, `adapter_config.json`, `training_metadata.json`)                                                                           |
-
-A new run refuses a nonempty directory. `--resume` continues from the latest complete
-checkpoint, skipping one interrupted while saving, and restarts from step 0 when the run
-has none yet. It fails if the stage, base model, LoRA settings, selected data, or prompt
-template differ from `run.json`. These checks run on every distributed process before the
-main process writes anything, so an invalid start fails everywhere instead of leaving
-processes waiting. Only adapter weights are saved; pretrained weights are never
-modified. Merging and inference export are separate commands. `report_to` adds trackers
-such as TensorBoard; the local files are always written and need no tracking server.
-
-## Evaluation
+The BF16 template is `config/training/textual.toml` and the NF4 template is
+`config/training/textual_qlora.toml`. The default rank is 16, alpha 32,
+dropout 0.05, learning rate 1e-4, effective batch 8, and one epoch.
+The quantized template freezes quantized language-model weights while keeping
+the vision encoder and LM head unquantized.
 
 ```bash
-uv run python scripts/evaluate_textual.py --config config/training/textual.toml \
-  --adapter .artifacts/training/textual/qwen3vl-2b-cuwm-lora-r16/adapter \
-  --output-dir .artifacts/training/textual/qwen3vl-2b-cuwm-lora-r16/evaluation/validation
-uv run python scripts/evaluate_visual.py --config config/training/visual.toml \
-  --adapter .artifacts/training/visual/mage-flow-edit-cuwm-lora-r32/adapter \
-  --output-dir .artifacts/training/visual/mage-flow-edit-cuwm-lora-r32/evaluation/validation
-uv run python scripts/evaluate_visual.py --config config/training/visual.toml \
-  --adapter .artifacts/training/visual/mage-flow-edit-cuwm-lora-r32/adapter \
-  --model-id mage-flow-community/Mage-Flow-Edit-Turbo \
-  --revision 66df6fa1aba5b40cd4120739134292eab9779da3 --steps 4 --cfg 1 \
-  --output-dir .artifacts/training/visual/mage-flow-edit-cuwm-lora-r32/evaluation/turbo
+cuwm scripts/train_textual.py --config /content/cuwm-textual.toml --check-config
+cuwm scripts/train_textual.py --config /content/cuwm-textual.toml --smoke
+cuwm scripts/train_textual.py --config /content/cuwm-textual.toml --profile
+cuwm scripts/train_textual.py --config /content/cuwm-textual.toml --overfit
+cuwm scripts/train_textual.py --config /content/cuwm-textual.toml
+cuwm scripts/train_textual.py --config /content/cuwm-textual.toml --resume
 ```
 
-Omit `--adapter` to evaluate the base model as the baseline on the same subset. Subsets
-are chosen by a seeded hash of sample identifiers.
+For a fresh-runtime recovery drill, start a new smoke run with
+`--smoke --stop-after-step 2`. Recreate the same configuration and continue
+with `--smoke --resume-smoke`.
 
-- Textual: validation loss on supervised tokens during training; the evaluation script
-  saves, per sample, the supervised loss, greedy prediction with the inference limit of
-  512 new tokens, the reference, and lengths in characters, words, and tokens, plus
-  whether the token limit was reached. Lexical overlap is not reported because it does not
-  measure semantic correctness; the stored predictions are meant for a semantic review,
-  such as the existing `cuwm/transition_judge.j2` prompt.
-- Visual: deterministic validation flow-matching loss during training; the evaluation
-  script renders a fixed subset with fixed seeds through the official sampler and saves
-  current, expected, and generated screenshots without padding. Metrics are MAE, PSNR,
-  and SSIM for the generation and for the unchanged-input baseline, plus MAE on changed
-  and unchanged pixels, where the change mask is the per-channel difference between the
-  current and expected screenshots above `change_threshold`. Region errors are diagnostics,
-  not a semantic evaluation. LPIPS is not computed, because it would add a dependency that
-  downloads pretrained network weights. The official sampler runs a content-policy check
-  and may replace a refused sample with a placeholder image.
+## Visual training
 
-The defaults for the Mage-Flow-Edit (RL) checkpoint are 30 steps and guidance 5.0.
+The source image is the current screenshot. The editing instruction comes from
+the original annotated transition and the CUWM preservation prompt. The
+target screenshot supplies clean latents. The trainer adds noise to target
+latents only, concatenates clean reference latents with separate image
+positions, and scores velocity error on target tokens only. VAE and Qwen3
+text encoder are frozen. Paired preprocessing preserves screen geometry and
+uses a shared resize and padding without crops or flips. The pinned Klein
+tokenizer checks found a maximum instruction length of 510 tokens within its
+512-token budget.
 
-## Export and deployment
+The BF16 template is `config/training/visual.toml`. It uses rank 16, alpha 16,
+one epoch, effective batch 8 and a 1,360-pixel maximum long edge. The local
+cache is keyed by checkpoint, encoder software, prompt, image checksums and
+preprocessing settings. Completed entries can be reused after interruption
+when the cache directory survives; a fresh Colab VM rebuilds a local cache.
+Budget roughly 27 GB for the full cache, in addition to the dataset and model
+weights. A bounded profile populates only the entries it uses.
 
 ```bash
-uv run python scripts/export_adapter.py textual --adapter RUN/adapter --merged-dir MERGED_DIR
-uv run python scripts/export_adapter.py visual --adapter RUN/adapter \
-  --sdcpp-lora cuwm_visual_lora.safetensors --merged-dir MERGED_DIR
+cuwm scripts/train_visual.py --config /content/cuwm-visual.toml --check-config
+cuwm scripts/train_visual.py --config /content/cuwm-visual.toml --smoke
+cuwm scripts/train_visual.py --config /content/cuwm-visual.toml --profile
+cuwm scripts/train_visual.py --config /content/cuwm-visual.toml
+cuwm scripts/train_visual.py --config /content/cuwm-visual.toml --resume
 ```
 
-Textual, vLLM 0.30: Qwen3-VL supports LoRA for language-model modules. Serve the base
-model with the adapter and request it by name, then set `model = "qwen3-vl-cuwm"` in
-`[text_model]` of `config/cuwm.toml`:
+For the visual recovery drill, use `--smoke --stop-after-step 1`, then
+`--smoke --resume-smoke` in a fresh runtime with the same settings.
+
+## Profiling and checkpoints
+
+Start with BF16 on an available A100 or H100. For textual training on an L4,
+profile NF4 and BF16 if both pass preflight and fit. The T4 has no native BF16
+support. For a textual FP16 NF4 trial, select `textual_qlora.toml` with
+`PRECISION = "fp16"` and verify the smoke run. Visual
+training currently requires BF16. An L4 visual run may need a lower resolution
+cap and must pass the paired edit smoke test. These are candidates until GPU
+memory and throughput are measured.
+
+The profile writes `profile.jsonl` and `summary.json`. It records allocated
+and reserved peak memory, pass duration, optimizer step duration, samples per
+second and separate setup, cache, validation and storage overheads. The
+steady-state estimate excludes the configured warmup optimizer steps. Run
+profiles sequentially in separate GPU sessions.
 
 ```bash
-vllm serve Qwen/Qwen3-VL-2B-Instruct --revision 89644892e4d85e24eaac8bacfd4f463576704203 \
-  --served-model-name qwen3-vl --max-model-len 60000 \
-  --enable-lora --max-lora-rank 16 --lora-modules qwen3-vl-cuwm=/path/to/adapter
+cuwm scripts/cuwm_training_preflight.py budget \
+  --profile /content/cuwm-runs/textual-cuwm-r16-profile/summary.json \
+  --steps "$optimizer_steps" --units-per-hour "$observed_colab_rate" \
+  --overhead-seconds "$measured_overhead" --reserve 0.25
 ```
 
-The inference server launcher (`src/kernels/inference-server/core.template.py`) does not
-pass LoRA flags, so it needs this change, or it can serve a merged checkpoint uploaded to
-a location the server can download. Adapters must keep `bias = "none"` and no
-`modules_to_save`, and vision-tower adapters would need vLLM's experimental tower LoRA flag.
+Estimate each model once and keep their combined estimate, including reserve,
+under the 200-unit budget. Set the notebook's time limit below the session and
+budget boundary to leave time for shutdown. Set a step cadence that corresponds
+to about 10–20 minutes of measured runtime. The time-based checkpoint cadence
+also bounds progress between saves at optimizer boundaries. The available GPUs,
+runtime limits and effective compute rate can vary. [Colab runtime FAQ](https://research.google.com/colaboratory/faq.html)
 
-Visual, stable-diffusion.cpp: its Mage-Flow loader accepts PEFT `lora_A`/`lora_B` tensors
-under the `diffusion_model.` prefix but applies scale 1 unless alpha is present, so the
-export writes a per-module `alpha` tensor that restores `alpha / rank`. Place the file in
-the server's LoRA directory and request it per call: the native endpoints take
-`lora: [{path, multiplier}]`, and the OpenAI-compatible endpoint documents the same field
-inside `<sd_cpp_extra_args>`, which `StableDiffusionImageModel` does not send yet. The
-server refuses LoRA changes while a job is running. The adapter is trained on
-Mage-Flow-Edit; serving Mage-Flow-Edit with 30 steps and guidance 5.0 matches training,
-while serving Turbo with four steps is an unverified transfer. stable-diffusion.cpp does
-not apply the 384-pixel cap to the condition encoder's image, unlike the official
-pipeline used for training. `--merged-dir` writes a complete Mage-Flow repository copy
-with merged transformer weights for the official pipeline; converting it for
-stable-diffusion.cpp follows the same procedure as the base model and is unverified.
+Training writes locally and publishes checksum-verified checkpoint snapshots
+to Drive when configured. Checkpoints include adapter, optimizer, scheduler,
+progress, RNG and run identity. Restore selects the newest valid checkpoint
+and checks the model, selected data, prompts, optimizer schedule and precision.
+The previous complete checkpoint is retained on Drive. Restore the same training
+configuration, including optimizer steps, dataset version, seed and run name.
+Runtime and storage settings can be adjusted for a fresh session.
 
-## Configuration reference
+## Colab notebooks
 
-All tables reject unknown keys. Omitted keys use the defaults in `config.py`.
+1. Open [textual](../../notebooks/04_cuwm_textual_lora.ipynb) or
+   [visual](../../notebooks/05_cuwm_visual_lora.ipynb) in Colab. Set the exact Git
+   commit, run name and archive location. Run the cells in order.
+2. Start with `preflight`, then use `smoke` and `profile` after choosing a GPU.
+   Authorize `train` only after checking the budget. Use `resume` with the
+   original run name and schedule after an interruption.
+3. Use `export` to package the persisted run without initializing CUDA. Open
+   the [results notebook](../../notebooks/06_cuwm_training_results.ipynb) to
+   inspect loss, learning rate, gradient norms, profiling and fixed validation
+   examples without retraining.
 
-| File                           | Tables                                                                                                                                  |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `config/training/data.toml`    | root (`output_dir`, `image_root`, `seed`, `decode_images`, `workers`), `[source]`, `[splits]`                                           |
-| `config/training/textual.toml` | `[model]`, `[data]`, `[data.train_quality]`, `[data.eval_quality]`, `[lora]`, `[optimization]`, `[runtime]`, `[evaluation]`, `[output]` |
-| `config/training/visual.toml`  | as textual, plus `[flow_matching]` and `[cache]`                                                                                        |
+The official VS Code extension can connect a notebook to a Colab kernel. The
+notebooks explicitly check out the repository onto the remote VM. Keep the
+client connected or use a background execution feature offered by the account.
+Checkpointing covers runtime loss. [Official Colab VS Code extension](https://marketplace.visualstudio.com/items?itemName=google.colab)
 
-Key settings: `model_id` and `revision` select the checkpoint; `prompt_set` selects the
-CUWM templates; `min_pixels` and `max_pixels` (textual, set together) bound the visual token budget;
-`max_size`, `padding_multiple`, and `vl_condition_long_edge` (visual) set the geometry;
-`micro_batch_size`, `gradient_accumulation_steps`, `precision`, `gradient_checkpointing`,
-`dataloader_workers`, and `pin_memory` configure GPU usage; `eval_steps`, `save_steps`,
-`save_total_limit`, and `logging_steps` set cadences; `seed` defaults to 2026. Paths are
-relative to the repository root or absolute; secrets such as `HF_TOKEN` stay in the
-environment.
+## Export and handoff
+
+A published run contains resumable checkpoints separately from its final
+and best validation adapters. Export selects the most recent verified
+artifact snapshot and retains both adapter variants, metadata and checksums.
+
+```bash
+cuwm scripts/export_adapter.py textual --run-dir "$drive/runs/textual-cuwm-r16" \
+  --output-dir "$drive/exports/textual"
+cuwm scripts/export_adapter.py visual --run-dir "$drive/runs/visual-cuwm-r16" \
+  --output-dir "$drive/exports/visual"
+cuwm scripts/export_adapter.py handoff --textual "$drive/exports/textual" \
+  --visual "$drive/exports/visual" --output-dir "$drive/handoff" --serving-root /models/handoff
+```
+
+The handoff uses the best validation adapters by default. Pass `--final` to
+select the final adapters. The generated server config registers the textual
+adapter under `cuwm-textual-lora`, leaving the policy alias `qwen3-vl` available.
+The visual adapter has both PEFT and Diffusers weights. The server config
+requests the PEFT adapter using the existing vLLM-Omni LoRA flags. Mount the
+handoff and the exact distilled FLUX snapshot in the server as documented
+inside the package. Configure the serving environment and adapter paths before
+running this check. Direct vLLM-Omni adapter loading and output quality are
+pending live verification.
+
+```bash
+hf download black-forest-labs/FLUX.2-klein-4B \
+  --revision e7b7dc27f91deacad38e78976d1f2b499d76a294 \
+  --local-dir /models/handoff/checkpoints/flux2-klein
+```
+
+On the serving host, run these in separate processes in the configured
+vLLM-Omni environment. Select the devices and API keys for the host.
+
+```bash
+vllm serve Qwen/Qwen3-VL-8B-Instruct \
+  --revision 0c351dd01ed87e9c1b53cbc748cba10e6187ff3b \
+  --served-model-name qwen3-vl --port 8000 --enable-lora --max-lora-rank 16 \
+  --lora-modules cuwm-textual-lora=/models/handoff/textual/best_adapter
+
+vllm serve /models/handoff/checkpoints/flux2-klein --omni \
+  --served-model-name flux2-klein-cuwm --port 8001 --lora-backend peft \
+  --lora-path /models/handoff/visual/best_adapter
+```
+
+Set `OPENAI_BASE_URL` and `IMAGE_BASE_URL` to those endpoints with the
+`/v1` suffix. Set `OPENAI_API_KEY` and `IMAGE_API_KEY` to the serving keys,
+or use placeholder values for unauthenticated loopback servers.
+
+```bash
+uv run python scripts/smoke_cuwm_inference.py --config handoff/cuwm.toml \
+  --dataset-dir data/processed/cuwm_export_edit --image-root data/raw/cuwm \
+  --output-dir .artifacts/training/serving-smoke
+```
+
+This check saves one fixed validation transition and its generated image.
+The original server, CUWM and agent configs select the frozen baseline.
+
+If the textual runtime rejects direct LoRA loading, export a separate merged
+Qwen3-VL copy and serve it on a dedicated endpoint so the policy still uses
+the original checkpoint. The merge needs host memory and disk for the full
+backbone.
+
+```bash
+cuwm scripts/export_adapter.py merge-textual --config /content/cuwm-textual.toml \
+  --adapter "$drive/handoff/textual/best_adapter" --output-dir /content/cuwm-merged
+```
 
 ## Verification status
 
-Executed locally on CPU (Python 3.14.10, scratch environment with Pillow 11.3.0 instead
-of 11.0.0 because no Python 3.14 wheel exists, without the `training` group): unit tests for configuration validation,
-record parsing, canonicalization, image validation, AgentNet pairing, label joins,
-trajectory splits, quality filters, stage selection, dataset preparation, completion
-masks, chat message structure, template fingerprints, target-module patterns, image
-geometry, metrics, cache keys, noise levels, and run metadata; black, isort, flake8, and
-ty on the new code; the prepare and `--check-config` commands on synthetic screenshots.
-
-Not executed: model loading, tokenization with the real processor, training, resumption,
-evaluation, export, and inference serving of adapters. The following are therefore
-runtime-unverified: the Trainer and Accelerate loops, PEFT injection into the plain
-`MageFlow` module, the `mage_flow` private helper signatures at the pinned commit, the
-latent cache round trip, memory and throughput, installation of the locked `training`
-group, flash-attn on Python 3.14, adapter loading in vLLM and stable-diffusion.cpp,
-and the transfer of an Edit adapter to Turbo.
-
-## Limitations
-
-- The AgentNet action converter follows PyAutoGUI signatures and the argument names seen
-  in the EDA, but the real `value.code` variants have not been inspected here; check
-  `source.unconvertible_actions` in the first validation report. Actions convert to the
-  agent's default `relative` coordinate type; an agent configured with `absolute`
-  coordinates would need processed-image pixels instead.
-- The official Mage-Flow weights are unavailable from Microsoft; the default mirror is
-  unverifiable against them.
-- The noise-level distribution is an assumption, and no Mage-Flow training recipe exists
-  for LoRA or for the distilled Turbo model.
-- Teacher-forced visual training follows the requested setup; the CUWM paper describes
-  conditioning on predicted transitions.
-- The CUDA torch setup needs a team decision on the torch index layout.
-- Generation-based evaluation is a separate command and is never run during training.
+The full dataset and archive round trip were verified on CPU. CPU tests cover
+completion masking, sparse-loss parity, the paired FLUX objective, a tiny
+Diffusers adapter round trip, checkpoint corruption recovery and handoff
+checksum verification. Colab CUDA execution, full pretrained-weight reload,
+interruption drills, production adapter serving, and final model quality
+still require a GPU. No paid training has run.

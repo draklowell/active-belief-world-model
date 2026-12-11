@@ -87,7 +87,7 @@ jobs:
         run: uv python install
 
       - name: Install Python dependencies
-        run: uv sync --locked
+        run: uv sync --locked --group training
 
       - name: pytest
         run: uv run --locked --no-sync pytest

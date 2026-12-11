@@ -20,6 +20,8 @@ ADAPTER_DIR = "adapter"
 EVALUATION_DIR = "evaluation"
 CHECKPOINT_PREFIX = "checkpoint-"
 RESUME_COMPATIBILITY_KEYS = ("stage", "base_model", "lora", "dataset", "prompt_templates")
+RESUME_CONFIG_KEYS = ("model", "lora", "optimization", "flow_matching")
+RESUME_RUNTIME_KEYS = ("seed", "precision", "gradient_checkpointing")
 TRACKED_PACKAGES = (
     "torch",
     "torchvision",
@@ -130,6 +132,7 @@ def describe_run(
             "manifest_fingerprint": dataset_metadata["manifest_fingerprint"],
             "splits_fingerprint": dataset_metadata["splits_fingerprint"],
         }
+        | ({"version": config.data.dataset_version} if config.data.dataset_version else {})
         | {
             split: {"fingerprint": fingerprint_frame(samples), "counts": counts}
             for split, (samples, counts) in selections.items()
@@ -202,6 +205,17 @@ def check_resume_compatibility(run_dir: Path, run_metadata: dict) -> None:
         if json.dumps(recorded.get(key), sort_keys=True, default=str)
         != json.dumps(run_metadata.get(key), sort_keys=True, default=str)
     ]
+    recorded_config = recorded.get("config", {})
+    current_config = run_metadata.get("config", {})
+    changed.extend(
+        name for name in RESUME_CONFIG_KEYS if recorded_config.get(name) != current_config.get(name)
+    )
+    changed.extend(
+        name
+        for name in RESUME_RUNTIME_KEYS
+        if recorded_config.get("runtime", {}).get(name)
+        != current_config.get("runtime", {}).get(name)
+    )
     if changed:
         raise ValueError(f"Cannot resume {run_dir}: {changed} differ from the recorded run.")
 
