@@ -52,13 +52,14 @@ dev = [
 training = [
     "accelerate==1.16.0",
     "bitsandbytes==0.50.2 ; sys_platform == 'linux'",
-    "diffusers>=0.38,<0.41",
-    "einops>=0.8",
-    "mage-flow",
+    "diffusers==0.40.0",
+    "einops==0.8.2",
     "peft==0.22.0",
+    "psutil==5.9.8",
     "safetensors==0.8.0",
     "scikit-image==0.26.0",
-    "transformers>=5.5,<5.6",
+    "tomli-w==1.2.0",
+    "transformers==5.5.4",
 ]
 
 [tool.setuptools.packages.find]
@@ -102,7 +103,6 @@ explicit = true
 [tool.uv.sources]
 torch = { index = "pytorch-cpu", marker = "sys_platform != 'darwin'" }
 torchvision = { index = "pytorch-cpu", marker = "sys_platform != 'darwin'" }
-mage-flow = { git = "https://github.com/microsoft/Mage", subdirectory = "mage_flow", rev = "ebe8581c2b28581ee204e94685b23dc5f65b3437" }
 
 [tool.black]
 line-length = 100

@@ -55,12 +55,27 @@ def main() -> None:
     mode.add_argument(
         "--resume", action="store_true", help="Continue the configured run from its checkpoint."
     )
+    mode.add_argument("--smoke", action="store_true", help="Run a bounded LoRA and export test.")
+    mode.add_argument("--profile", action="store_true", help="Profile five optimizer updates.")
+    mode.add_argument(
+        "--overfit", action="store_true", help="Check learning on four train samples."
+    )
+    parser.add_argument(
+        "--resume-smoke", action="store_true", help="Resume a previously interrupted smoke run."
+    )
+    parser.add_argument(
+        "--stop-after-step", type=int, choices=[1, 2, 3], help="Interrupt a smoke run at this step."
+    )
     args = parser.parse_args()
     config = load_textual_config(args.config)
     check_textual_config(config)
     if args.check_config:
         return
-    from training.textual import scan_sequence_lengths, train_textual_model
+    from training.textual import (
+        build_textual_probe_config,
+        scan_sequence_lengths,
+        train_textual_model,
+    )
 
     if args.check_data:
         lengths = scan_sequence_lengths(config)
@@ -76,7 +91,16 @@ def main() -> None:
             path,
         )
         return
-    adapter_dir = train_textual_model(config, args.resume)
+    run_mode = next(
+        (name for name in ("smoke", "profile", "overfit") if getattr(args, name)), "train"
+    )
+    if (args.resume_smoke or args.stop_after_step is not None) and run_mode != "smoke":
+        parser.error("--resume-smoke and --stop-after-step require --smoke.")
+    if run_mode != "train":
+        config = build_textual_probe_config(config, run_mode)
+    adapter_dir = train_textual_model(
+        config, args.resume or args.resume_smoke, run_mode, args.stop_after_step
+    )
     logger.info("Saved the final adapter to %s", adapter_dir)
 
 
