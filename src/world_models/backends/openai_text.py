@@ -1,30 +1,20 @@
 import base64
 import logging
 from io import BytesIO
-from ssl import SSLError
 
-import backoff
 from decouple import config
-from openai import APIConnectionError, BadRequestError, InternalServerError, OpenAI, RateLimitError
+from openai import OpenAI
 from openai.types.chat import ChatCompletionContentPartParam, ChatCompletionMessageParam
 from PIL import Image
+
+from endpoint_retry import retry_unavailable_endpoint
+from experiment_log import SpanType, span
 
 logger = logging.getLogger(__name__)
 
 
-def encode_png_base64(screenshot: bytes) -> str:
-    """Re-encode an image as PNG and return it as base64 text for a data URL.
-
-    Args:
-        screenshot: Encoded image in any format Pillow reads.
-
-    Returns:
-        Base64 text of the PNG encoding.
-    """
-    with Image.open(BytesIO(screenshot)) as image:
-        buffer = BytesIO()
-        image.save(buffer, format="PNG")
-    return base64.b64encode(buffer.getvalue()).decode("ascii")
+class TruncatedResponseError(ValueError):
+    """Error raised when a text response stops at the `max_tokens` limit."""
 
 
 class OpenAITextModel:
@@ -37,6 +27,8 @@ class OpenAITextModel:
         base_url: Endpoint URL, or OPENAI_BASE_URL from decouple when omitted.
         api_key_env: Environment variable containing the API key.
         timeout: Request timeout in seconds.
+        repetition_penalty: vLLM repetition penalty, which stops greedy decoding from looping,
+            or None to omit it and keep the server default.
         chat_template_kwargs: Options for the server's chat template, such as
             `{"enable_thinking": False}` for Qwen3.5, or None to send none.
     """
@@ -49,11 +41,13 @@ class OpenAITextModel:
         base_url: str | None = None,
         api_key_env: str = "OPENAI_API_KEY",
         timeout: float = 120.0,
+        repetition_penalty: float | None = None,
         chat_template_kwargs: dict | None = None,
     ) -> None:
         self.model = model
         self.max_tokens = max_tokens
         self.temperature = temperature
+        self.repetition_penalty = repetition_penalty
         self.chat_template_kwargs = chat_template_kwargs
         self.client = OpenAI(
             base_url=base_url if base_url is not None else config("OPENAI_BASE_URL"),
@@ -72,59 +66,78 @@ class OpenAITextModel:
         Returns:
             Nonempty generated text.
         """
-        return self.generate_from_screenshots([screenshot], prompt, system_prompt=system_prompt)
+        return self.generate_from_images([screenshot], prompt, system_prompt=system_prompt)
 
-    @backoff.on_exception(
-        backoff.constant,
-        (SSLError, RateLimitError, BadRequestError, InternalServerError, APIConnectionError),
-        interval=30,
-        max_tries=5,
-    )
-    def generate_from_screenshots(
+    @retry_unavailable_endpoint
+    def generate_from_images(
         self, screenshots: list[bytes], prompt: str, *, system_prompt: str
     ) -> str:
-        """Request text using the supplied prompts and full-resolution screenshots.
+        """Request text using the supplied prompts and full-resolution screenshots in order.
 
-        The screenshots are attached in the given order before the prompt, so the prompt can refer
-        to them as the first, second, and later images.
+        A response that stops at `max_tokens` raises TruncatedResponseError, so a caller can
+        discard that one prediction instead of failing the task.
 
         Args:
-            screenshots: Encoded images, such as the current and the next GUI state.
+            screenshots: Encoded images attached before the prompt, in the order the prompt
+                refers to them.
             prompt: User instruction supplied by the caller.
             system_prompt: Domain instructions supplied by the caller.
 
         Returns:
             Nonempty generated text.
         """
-        content: list[ChatCompletionContentPartParam] = [
-            {
-                "type": "image_url",
-                "image_url": {"url": f"data:image/png;base64,{encode_png_base64(screenshot)}"},
-            }
-            for screenshot in screenshots
-        ]
+        content: list[ChatCompletionContentPartParam] = []
+        for screenshot in screenshots:
+            with Image.open(BytesIO(screenshot)) as image:
+                buffer = BytesIO()
+                image.save(buffer, format="PNG")
+            encoded_image = base64.b64encode(buffer.getvalue()).decode("ascii")
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{encoded_image}"},
+                }
+            )
         content.append({"type": "text", "text": prompt})
         messages: list[ChatCompletionMessageParam] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": content},
         ]
-        logger.info("Requesting text with %d screenshots from %s", len(screenshots), self.model)
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            max_tokens=self.max_tokens,
-            temperature=self.temperature,
-            extra_body=(
-                {"chat_template_kwargs": self.chat_template_kwargs}
-                if self.chat_template_kwargs is not None
-                else None
-            ),
-        )
+        extra_body = {
+            name: value
+            for name, value in (
+                ("repetition_penalty", self.repetition_penalty),
+                ("chat_template_kwargs", self.chat_template_kwargs),
+            )
+            if value is not None
+        }
+        logger.info("Requesting text from %s", self.model)
+        with span(
+            "chat_completion",
+            SpanType.CHAT_MODEL,
+            inputs={
+                "model": self.model,
+                "messages": messages,
+                "max_tokens": self.max_tokens,
+                "temperature": self.temperature,
+            }
+            | extra_body,
+        ) as completion_span:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                max_tokens=self.max_tokens,
+                temperature=self.temperature,
+                extra_body=extra_body or None,
+            )
+            completion_span.outputs = response
         if not response.choices:
             raise ValueError("The textual inference endpoint returned no choices.")
         choice = response.choices[0]
         if choice.finish_reason == "length":
-            raise ValueError("The text response was truncated; increase max_tokens.")
+            raise TruncatedResponseError(
+                f"The text response stopped at max_tokens={self.max_tokens}."
+            )
         text = choice.message.content
         if text is None or not text.strip():
             raise ValueError("The textual inference endpoint returned no usable text.")

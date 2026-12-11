@@ -2,5 +2,7 @@ Action Option {{ index }}:
  - Action:
 ```json
 {{ action | tojson }}
-```
- - Predicted State Image: see below.
+```{% if transition is not none %}
+ - Predicted State Description:
+{{ transition }}{% endif %}{% if has_image %}
+ - Predicted State Image: see below.{% endif %}

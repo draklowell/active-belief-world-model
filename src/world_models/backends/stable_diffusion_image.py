@@ -2,12 +2,13 @@ import base64
 import json
 import logging
 from io import BytesIO
-from ssl import SSLError
 
-import backoff
 from decouple import config
-from openai import APIConnectionError, BadRequestError, InternalServerError, OpenAI, RateLimitError
+from openai import OpenAI
 from PIL import Image, ImageOps
+
+from endpoint_retry import retry_unavailable_endpoint
+from experiment_log import SpanType, span
 
 logger = logging.getLogger(__name__)
 
@@ -55,12 +56,31 @@ class StableDiffusionImageModel:
             timeout=timeout,
         )
 
-    @backoff.on_exception(
-        backoff.constant,
-        (SSLError, RateLimitError, BadRequestError, InternalServerError, APIConnectionError),
-        interval=30,
-        max_tries=5,
-    )
+    def build_edit_request(self, prompt: str) -> tuple[str, dict[str, object]]:
+        """Encode configured sampling controls for the stable-diffusion.cpp edit endpoint.
+
+        Args:
+            prompt: Image-editing instruction supplied by the caller.
+
+        Returns:
+            The prompt with any `<sd_cpp_extra_args>` block appended, and an empty mapping of
+            additional multipart form fields.
+        """
+        sample_params: dict[str, object] = {}
+        if self.steps is not None:
+            sample_params["sample_steps"] = self.steps
+        if self.cfg is not None:
+            sample_params["guidance"] = {"txt_cfg": self.cfg, "img_cfg": self.cfg}
+        extra_params: dict[str, object] = {}
+        if sample_params:
+            extra_params["sample_params"] = sample_params
+        if self.seed is not None:
+            extra_params["seed"] = self.seed
+        if extra_params:
+            prompt += f"<sd_cpp_extra_args>{json.dumps(extra_params)}</sd_cpp_extra_args>"
+        return prompt, {}
+
+    @retry_unavailable_endpoint
     def generate(self, screenshot: bytes, prompt: str) -> bytes:
         """Render a transition and return PNG bytes, removing only alignment padding.
 
@@ -90,34 +110,37 @@ class StableDiffusionImageModel:
         )
         image_buffer = BytesIO()
         image.save(image_buffer, format="PNG")
-        sample_params: dict[str, object] = {}
-        if self.steps is not None:
-            sample_params["sample_steps"] = self.steps
-        if self.cfg is not None:
-            sample_params["guidance"] = {"txt_cfg": self.cfg, "img_cfg": self.cfg}
-        extra_params: dict[str, object] = {}
-        if sample_params:
-            extra_params["sample_params"] = sample_params
-        if self.seed is not None:
-            extra_params["seed"] = self.seed
-        if extra_params:
-            prompt += f"<sd_cpp_extra_args>{json.dumps(extra_params)}</sd_cpp_extra_args>"
+        request_prompt, extra_fields = self.build_edit_request(prompt)
         logger.info("Requesting image edit from %s", self.model)
-        response = self.client.images.edit(
-            model=self.model,
-            image=("screenshot.png", image_buffer.getvalue(), "image/png"),
-            prompt=prompt,
-            size=f"{padded_width}x{padded_height}",
-            n=1,
-            response_format="b64_json",
-            output_format="png",
-        )
-        if not response.data or not response.data[0].b64_json:
-            raise ValueError(
-                "The image inference endpoint returned no usable image; "
-                "expected inline data[0].b64_json."
+        size = f"{padded_width}x{padded_height}"
+        with span(
+            "image_edit",
+            SpanType.TOOL,
+            inputs={
+                "model": self.model,
+                "image": image_buffer.getvalue(),
+                "prompt": request_prompt,
+                "size": size,
+                **extra_fields,
+            },
+        ) as edit_span:
+            response = self.client.images.edit(
+                model=self.model,
+                image=("screenshot.png", image_buffer.getvalue(), "image/png"),
+                prompt=request_prompt,
+                size=size,
+                n=1,
+                response_format="b64_json",
+                output_format="png",
+                extra_body=extra_fields,
             )
-        image_bytes = base64.b64decode(response.data[0].b64_json, validate=True)
+            if not response.data or not response.data[0].b64_json:
+                raise ValueError(
+                    "The image inference endpoint returned no usable image; "
+                    "expected inline data[0].b64_json."
+                )
+            image_bytes = base64.b64decode(response.data[0].b64_json, validate=True)
+            edit_span.outputs = {"image": image_bytes, "usage": response.usage}
         buffer = BytesIO()
         with Image.open(BytesIO(image_bytes)) as prediction:
             if prediction.size != (padded_width, padded_height):

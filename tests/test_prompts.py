@@ -94,7 +94,12 @@ def test_tool_schema_preserves_quoted_multiline_and_literal_template_text() -> N
     description = 'Click "File" & keep <tag> and {{ literal }}.\nNext line.\n'
     actions = "Use 'quotes', {% raw %}, and \\backslashes.\n"
     tools = json.loads(
-        render("qwen3vl/tools.json.j2", description_prompt=description, action_descriptions=actions)
+        render(
+            "qwen3vl/tools.json.j2",
+            description_prompt=description,
+            action_descriptions=actions,
+            allow_scroll_path=False,
+        )
     )
     assert tools["function"]["description"] == description
     assert tools["function"]["parameters"]["properties"]["action"]["description"] == actions
@@ -112,7 +117,11 @@ def test_tojson_keeps_key_order_and_literal_characters() -> None:
 @pytest.mark.parametrize("missing", ["description_prompt", "action_descriptions"])
 def test_tool_schema_rejects_missing_descriptions(missing: str) -> None:
     """Report the missing schema variable before attempting to parse rendered JSON."""
-    context = {"description_prompt": "Desktop.", "action_descriptions": "Click."}
+    context = {
+        "description_prompt": "Desktop.",
+        "action_descriptions": "Click.",
+        "allow_scroll_path": False,
+    }
     context.pop(missing)
     with pytest.raises(UndefinedError, match=missing):
         render("qwen3vl/tools.json.j2", **context)

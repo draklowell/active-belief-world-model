@@ -62,6 +62,17 @@ description is not a screenshot caption. Keep the complete structured action
 representation, including targeting arguments. Blank textual inputs fail; CUWM
 does not fabricate missing context.
 
+CUWM keeps no state between calls. `generate_text_desc` and `predict` accept an optional
+`belief` keyword, the rendered belief of the [belief tracker](../belief/README.md), which
+the `cuwm-qwen3vl` transition prompt adds as hidden-state context. The image-editing prompt
+never sees it. The paper prompt set has no belief input and raises `ValueError` when given
+one, so a belief is never silently dropped. With `belief=None` the prompts are unchanged.
+
+The module functions `render_transition_prompt` and `render_image_edit_prompt` render
+the exact prompts these methods submit. The
+[LoRA training package](../training/README.md) uses them, so fine-tuned models see the
+inference wording.
+
 For dependency injection, construct
 `CUWM(text_model=..., image_model=..., prompt_set="cuwm")` with objects
 implementing these contracts:
@@ -129,6 +140,7 @@ contains a `backend` identifier and that client's constructor options.
 | ------------- | ------------------------ | --------------------------- |
 | `text_model`  | `openai_compatible_text` | `OpenAITextModel`           |
 | `image_model` | `stable_diffusion_image` | `StableDiffusionImageModel` |
+| `image_model` | `vllm_omni_image`        | `VLLMOmniImageModel`        |
 
 The optional root key `prompt_set` selects the prompt template directory, for
 example `prompt_set = "cuwm-qwen3vl"` placed before the tables. Omit it to use the
@@ -139,10 +151,11 @@ require OpenAI-hosted models. `OpenAITextModel` uses Chat Completions, while
 `StableDiffusionImageModel` uses the stable-diffusion.cpp OpenAI-compatible Image
 Editing endpoint with its server-specific parameter encoding.
 
-Outside the CUWM contract, `OpenAITextModel.generate_from_screenshots` takes a list of
+Outside the CUWM contract, `OpenAITextModel.generate_from_images` takes a list of
 screenshots instead of one and attaches them in the given order before the prompt text,
-each re-encoded as PNG. The teacher that labels CUWM training transitions
-uses it to send the current and next screenshot; `generate` is the one-screenshot case.
+each re-encoded as PNG. The belief tracker uses it, and so does the teacher that labels
+CUWM training transitions to send the current and next screenshot; `generate` is the
+one-screenshot case.
 The server must accept that many images per request, for example vLLM's
 `--limit-mm-per-prompt`.
 
@@ -164,13 +177,19 @@ Adding a different API contract requires its adapter and one explicit branch
 in `build_cuwm`.
 
 The textual client accepts `max_tokens` (default 512), `temperature` (default
-0.0), `timeout` (default 120 seconds), and `chat_template_kwargs`, a table of chat
-template options sent as the vLLM request field of that name and omitted by
-default. Qwen3.5 thinks before answering unless
-`chat_template_kwargs = { enable_thinking = false }`. It preserves screenshot dimensions
-when encoding the request. Its vision-capable Chat Completions endpoint must
-accept a system prompt and base64 PNG `image_url` user content, and return
-nonempty text in `choices[0].message.content`. Empty or truncated replies fail.
+0.0), `timeout` (default 120 seconds), `repetition_penalty` (omitted by default), and
+`chat_template_kwargs`, a table of chat template options sent as the vLLM request field of
+that name and omitted by default. Qwen3.5 thinks before answering unless
+`chat_template_kwargs = { enable_thinking = false }`. It preserves screenshot dimensions when
+encoding the request. Its vision-capable Chat Completions endpoint must accept a system prompt
+and base64 PNG `image_url` user content, and return nonempty text in
+`choices[0].message.content`. Empty replies fail. A reply that stops at `max_tokens` raises
+`TruncatedResponseError`, a `ValueError` that the
+[CUWM agent](../agents/qwen3vl_cuwm/README.md) catches to drop that candidate.
+`repetition_penalty` is sent as a vLLM extra sampling parameter, so endpoints without vLLM
+sampling extensions may reject it. The shipped CUWM configurations set `max_tokens = 1024`
+and `repetition_penalty = 1.05`, because greedy transition requests repeated themselves until
+the 512-token limit and failed 3 of 36 tasks of the `small.json` CUWM baseline run.
 
 The image client accepts `max_size` (optional positive longest-side cap),
 `padding_multiple` (positive alignment divisor, default 1), `steps`, `cfg`, `seed`,
@@ -238,6 +257,45 @@ unexpected sizes, and exhausted API failures propagate; no image download or
 response fallback is attempted. A server that forces different output dimensions
 does not satisfy this contract. Configure resizing or alignment to match its
 requirements.
+
+### vLLM-Omni backend
+
+`vllm_omni_image` targets the vLLM-Omni Image Edits endpoint served by
+`vllm serve <model> --omni`, for example by the
+[inference server launcher](../inference_server/README.md) on any of its GPU backends.
+`config/cuwm-vllm-omni.toml` configures it with the Qwen3-VL text model and
+FLUX.2-klein-4B, served as `flux2-klein`, with the 4 steps and guidance 1.0 of its
+model card:
+
+```toml
+[image_model]
+backend = "vllm_omni_image"
+model = "flux2-klein"
+num_inference_steps = 4
+guidance_scale = 1.0
+seed = 2026
+padding_multiple = 16
+```
+
+`VLLMOmniImageModel` shares resizing, padding, response validation, and retries
+with `StableDiffusionImageModel`. It accepts `max_size`, `padding_multiple`,
+`timeout`, `base_url`, and `api_key_env` with the same meaning, and replaces
+`steps` and `cfg` with the server's field names `num_inference_steps` and
+`guidance_scale`. The prompt is sent unchanged. Configured `num_inference_steps`,
+`guidance_scale`, and `seed` values are sent as additional multipart form fields,
+explicit zeros included; omitted controls keep the model defaults. vLLM-Omni may
+silently ignore fields that a pipeline does not support. The `model` value must
+match the server's served model name.
+
+`lora_path` requests a PEFT LoRA adapter with every edit as the `lora` form field, a JSON
+object with `name`, `path`, and the optional `lora_scale` as `scale`. The path is a directory
+on the server or a Hugging Face repository, which the server downloads. vLLM-Omni 0.30
+deactivates all adapters for a request without `lora`, so the adapter is named per request
+instead of at server startup. `config/cuwm-vllm-omni-lora.toml` sets a placeholder
+`lora_path` for FLUX.2-klein-4B and requests the Qwen3-VL text adapter by its served name
+`qwen3-vl-cuwm`; see the [belief README](../belief/README.md#raw-models-and-lora-adapters).
+
+### Deployment
 
 Deploy stable-diffusion.cpp with the desired image-editing model and support for
 the documented inline controls before visual inference. The existing Qwen server

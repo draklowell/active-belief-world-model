@@ -206,6 +206,7 @@ def build_text_record(row: dict) -> dict:
         image=IMAGE_ATTACHMENT_MARKER,
         action=row["tool_call"],
         gui_description=row["gui_description"],
+        belief=None,
     )
     return {
         "id": row["id"],

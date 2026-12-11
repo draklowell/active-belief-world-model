@@ -10,8 +10,9 @@ import polars as pl
 import pytest
 from openai.types import Model
 
+from inference_server.settings import BACKENDS, load_server_settings
 from scripts import label_cuwm_transitions
-from world_models.backends.openai_text import OpenAITextModel
+from world_models.backends.openai_text import OpenAITextModel, TruncatedResponseError
 
 REPO_ROOT = Path(__file__).parent.parent
 
@@ -51,6 +52,7 @@ def test_render_annotation_prompt_uses_inference_action_and_ordered_markers() ->
         label_cuwm_transitions.NEXT_IMAGE_MARKER
     )
     assert "The toggle switch is on." not in prompt
+    assert "Belief" not in prompt
 
 
 def test_render_annotation_prompt_adds_next_observation_hint_on_request() -> None:
@@ -101,6 +103,18 @@ def test_read_served_checkpoint_rejects_a_server_without_the_name() -> None:
     """Check that a server serving another model name stops the run."""
     with pytest.raises(ValueError, match="does not serve 'cuwm-teacher'"):
         label_cuwm_transitions.read_served_checkpoint(served_models(("other", "Qwen/Other")))
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "revision"),
+    [(["--revision", "abc123", "--limit-mm-per-prompt", '{"image":2}'], "abc123"), ([], None)],
+)
+def test_read_server_revision_reads_the_vllm_revision_flag(
+    extra_args: list[str], revision: str | None
+) -> None:
+    """Check that the revision comes from the extra vLLM arguments of the server."""
+    vlm_settings = {"model": "Qwen/Teacher", "extra_args": extra_args}
+    assert label_cuwm_transitions.read_server_revision(vlm_settings) == revision
 
 
 SERVER_READING_BEFORE = {
@@ -185,14 +199,24 @@ class FakeTeacher:
         self.client = served_models(("cuwm-teacher", "Qwen/Teacher")).client
         self.client.base_url = httpx.URL("http://teacher-server:8000/v1/")
 
-    def generate_from_screenshots(
+    def generate_from_images(
         self, screenshots: list[bytes], prompt: str, *, system_prompt: str
     ) -> str:
         """Return a label naming the screenshots, or fail for the truncated transition."""
         FakeTeacher.requests.append((screenshots, prompt))
         if screenshots[0] == b"truncated":
-            raise ValueError("The text response was truncated; increase max_tokens.")
+            raise TruncatedResponseError("The text response stopped at max_tokens=512.")
         return f"Label of {screenshots[0].decode()} to {screenshots[1].decode()}."
+
+
+def write_server_config(path: Path, model: str) -> None:
+    """Write a teacher server configuration that serves a model at revision abc123."""
+    backend_tables = "".join(f'[{backend}]\nmodels = ["vlm"]\n\n' for backend in BACKENDS)
+    path.write_text(
+        'image = "vllm/vllm-omni:v0.30.0"\n\n'
+        f'[vlm]\nmodel = "{model}"\nextra_args = ["--revision", "abc123"]\n\n'
+        '[diffusion]\nmodel = "black-forest-labs/FLUX.2-klein-4B"\n\n' + backend_tables
+    )
 
 
 @pytest.fixture
@@ -209,13 +233,11 @@ def labelling_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         (images_dir / name).write_bytes(name.encode())
     (images_dir / "bad.png").write_bytes(b"truncated")
     pl.DataFrame(rows).write_parquet(tmp_path / "sample.parquet")
-    (tmp_path / "server.json").write_text(
-        json.dumps({"model": "Qwen/Teacher", "revision": "abc123"})
-    )
+    write_server_config(tmp_path / "server.toml", "Qwen/Teacher")
     (tmp_path / "labels.toml").write_text(
         f'transitions = "{tmp_path / "sample.parquet"}"\n'
         f'images_dir = "{images_dir}"\n'
-        f'server_config = "{tmp_path / "server.json"}"\n'
+        f'server_config = "{tmp_path / "server.toml"}"\n'
         "workers = 2\n\n"
         "[text_model]\n"
         'model = "cuwm-teacher"\n'
@@ -336,8 +358,7 @@ def test_main_rejects_a_server_running_another_checkpoint(
     labelling_run: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Check that labels are never written under the metadata of a different checkpoint."""
-    server_config = labelling_run.parent.parent / "server.json"
-    server_config.write_text(json.dumps({"model": "Qwen/Other"}))
+    write_server_config(labelling_run.parent.parent / "server.toml", "Qwen/Other")
     with pytest.raises(ValueError, match="runs Qwen/Teacher"):
         run_labelling(monkeypatch, labelling_run)
     assert FakeTeacher.requests == []
@@ -356,5 +377,9 @@ def test_repository_labelling_config_matches_the_client_and_the_teacher_server(
         settings = tomllib.load(config_file)
     client_options = set(inspect.signature(OpenAITextModel.__init__).parameters) - {"self"}
     assert set(settings["text_model"]) <= client_options
-    server_config = json.loads((REPO_ROOT / settings["server_config"]).read_text())
-    assert settings["text_model"]["model"] == server_config["served_model_name"]
+    server_settings = load_server_settings(REPO_ROOT / settings["server_config"])
+    assert settings["text_model"]["model"] == server_settings["vlm"]["served_model_name"]
+    assert settings["text_model"]["base_url"].startswith(
+        f"http://{server_settings['colab']['hostname']}:8000/"
+    )
+    assert label_cuwm_transitions.read_server_revision(server_settings["vlm"]) is not None

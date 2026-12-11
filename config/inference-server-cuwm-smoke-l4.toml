@@ -1,0 +1,45 @@
+image = "vllm/vllm-omni:v0.30.0"
+
+[vlm]
+model = "Qwen/Qwen3-VL-4B-Instruct"
+served_model_name = "cuwm-teacher"
+max_model_len = 16384
+enforce_eager = true
+extra_args = [
+    "--revision",
+    "ebb281ec70b05090aa6165b016eac8ec08e71b17",
+    "--limit-mm-per-prompt",
+    '{"image":2}',
+]
+
+[diffusion]
+model = "black-forest-labs/FLUX.2-klein-4B"
+served_model_name = "flux2-klein"
+extra_args = []
+
+[kaggle]
+accelerator = "NvidiaTeslaT4"
+hostname = "teacher-server"
+models = ["vlm"]
+
+[colab]
+accelerator = "gpu/L4"
+hostname = "teacher-server"
+models = ["vlm"]
+
+[vastai]
+image = "ghcr.io/draklowell/active-belief-world-model/inference-server:latest"
+gpu = "RTX_PRO_6000_WS"
+num_gpus = 1
+disk = 100
+min_cuda_version = 13.0
+models = ["vlm"]
+
+[modal]
+app_name = "abwm-inference-server"
+vlm_gpu = "L40S"
+diffusion_gpu = "L40S"
+scaledown_window = 900
+startup_timeout = 1200
+max_containers = 1
+models = ["vlm"]

@@ -58,7 +58,7 @@ Each call to `predict` performs one step:
    1. `Δ_i(t) ~ P(Δ | s(t), a_i(t))` with the CUWM textual stage, served by the
       same Qwen3-VL endpoint (`OPENAI_BASE_URL`) as the policy.
    2. `s_i(t+1) ~ P(s | s(t), Δ_i(t))` with the CUWM visual stage, served by
-      MageFlowEdit-Turbo on stable-diffusion.cpp (`IMAGE_BASE_URL`).
+      FLUX.2-klein-4B on vLLM-Omni (`IMAGE_BASE_URL`).
 4. Select `j ~ P(1..N | {a_i(t), s_i(t+1)} for i = 1..N, {a(k), s(k)} for t - K <= k <= t, g)`
    with the adapted [action selection prompt](../../prompts/templates/cuwm-qwen3vl/action_selection.j2)
    as the system prompt. The user message contains the same history, `s(t)`, and each
@@ -73,10 +73,17 @@ Each call to `predict` performs one step:
    call JSON without its description, and the benchmark repeats from
    step 1 until `DONE` or the step limit.
 
-`predict` returns a JSON trace with every candidate, its predicted transition
-`Δ_i(t)`, and the raw selection response, which `scripts/benchmark.py` records
-in the MLflow `predict` span. Exceptions from CUWM, such as a truncated
-transition, propagate and fail the task.
+Steps 3 and 4 depend on `selection_input` (see [Selection input](#selection-input)). When
+only one validated candidate remains, it is executed without CUWM or a selection request,
+because neither can change the choice.
+
+`predict` returns a JSON trace with every simulated candidate, its predicted transition
+`Δ_i(t)` (`null` when it was not simulated), and the raw selection response (`null` when no
+selection request was made), which `scripts/benchmark.py` records in the `predict` span of the
+experiment log. A CUWM transition that stops at the text model's `max_tokens`, usually because
+greedy decoding repeats itself, drops only that candidate with a warning; the remaining
+candidates are renumbered for selection. A step whose every transition is dropped returns no
+commands. Other CUWM exceptions propagate and fail the task.
 
 ## Validation
 
@@ -125,6 +132,13 @@ sentence differ, so each distinct action is simulated only once. Only validated,
 distinct candidates are simulated by CUWM. If none remain, CUWM and the
 selection request are skipped and the raw candidate response is returned.
 
+The policy sometimes escapes a newline twice in typed text, so the decoded `text` argument
+contains a literal backslash followed by `n`, which PyAutoGUI would type verbatim, for example
+`chrome://extensions/\n` in an address bar. `parse_candidates` replaces every literal `\n` in
+a `text` argument with a newline before deduplication, so CUWM, the selector, the history, and
+the executor all see the newline, which the converter types as an Enter key press. Text that
+should contain a literal backslash followed by `n` cannot be typed.
+
 `parse_selection` validates the selection object against a schema requiring an
 `integer` `action_idx` between 1 and the number of validated candidates.
 JSON Schema integers exclude `true` and `false`, so a boolean is rejected
@@ -140,7 +154,8 @@ them. A coordinate-free click, which the base agent executes at the current
 cursor position, is rejected because CUWM cannot simulate an unknown target.
 
 One step costs at most `N + 2` chat completions and `N` image edits, one
-completion and one edit per distinct candidate plus generation and selection.
+completion and one edit per distinct candidate plus generation and selection. A step with a
+single candidate costs one completion, the generation.
 
 ## Prompts
 
@@ -219,28 +234,70 @@ Changes to the action selection prompt:
 [`config/agent-qwen3vl-cuwm.toml`](../../../config/agent-qwen3vl-cuwm.toml)
 contains the agent options. Omitted keys use the defaults below.
 
-| Key               | Default              | Meaning                                                          |
-| ----------------- | -------------------- | ---------------------------------------------------------------- |
-| `model`           | `"qwen3-vl"`         | Served Qwen3-VL identifier for generation and selection          |
-| `max_tokens`      | `32768`              | Maximum generated tokens per policy request                      |
-| `temperature`     | `0.0`                | Policy sampling temperature                                      |
-| `top_p`           | `0.9`                | Policy nucleus sampling mass                                     |
-| `history_n`       | `4`                  | `K`, previous screenshot and action pairs; `0` disables history  |
-| `coordinate_type` | `"relative"`         | `relative` 1000x1000 grid or `absolute` processed pixels         |
-| `num_options`     | `5`                  | `N`, candidates requested per step                               |
-| `cuwm_config`     | `"config/cuwm.toml"` | CUWM TOML configuration; its `prompt_set` becomes `cuwm-qwen3vl` |
+| Key               | Default                     | Meaning                                                               |
+| ----------------- | --------------------------- | --------------------------------------------------------------------- |
+| `model`           | `"qwen3-vl"`                | Served Qwen3-VL identifier for generation and selection               |
+| `max_tokens`      | `32768`                     | Maximum generated tokens per policy request                           |
+| `temperature`     | `0.0`                       | Policy sampling temperature                                           |
+| `top_p`           | `0.9`                       | Policy nucleus sampling mass                                          |
+| `history_n`       | `4`                         | `K`, previous screenshot and action pairs; `0` disables history       |
+| `coordinate_type` | `"relative"`                | `relative` 1000x1000 grid or `absolute` processed pixels              |
+| `num_options`     | `5`                         | `N`, candidates requested per step                                    |
+| `cuwm_config`     | `"config/cuwm.toml"`        | CUWM TOML configuration; its `prompt_set` becomes `cuwm-qwen3vl`      |
+| `selection_input` | `"image"`                   | Selector input per candidate, see [Selection input](#selection-input) |
+| `belief_config`   | omitted                     | Belief tracker TOML configuration; omit to act without a belief       |
+| `belief_targets`  | `["policy", "world_model"]` | Components conditioned on the belief; `[]` tracks without using it    |
 
-The policy client reads `OPENAI_BASE_URL` and `OPENAI_API_KEY`. CUWM reads the
-endpoints configured in `config/cuwm.toml`, by default `OPENAI_BASE_URL` for the
-textual stage and `IMAGE_BASE_URL` with `IMAGE_API_KEY` for the visual stage.
+The policy client reads `OPENAI_BASE_URL` and `OPENAI_API_KEY`. The shipped agent
+configuration sets `cuwm_config = "config/cuwm-vllm-omni.toml"`, whose textual stage uses
+`OPENAI_BASE_URL` and whose visual stage uses `IMAGE_BASE_URL` with `IMAGE_API_KEY`. The
+[inference server launcher](../../inference_server/README.md) serves both endpoints on
+Kaggle, Colab, Vast.ai, or Modal. The paper's MageFlowEdit-Turbo is no longer available on
+Hugging Face and cannot be loaded by vLLM-Omni, so the server edits images with
+FLUX.2-klein-4B. `config/cuwm.toml` keeps the stable-diffusion.cpp setup.
 Run the benchmark from the repository root:
 
 ```bash
 uv run python scripts/benchmark.py \
   --agent-path agents.qwen3vl_cuwm.Qwen3VLCUWMAgent \
   --agent-config config/agent-qwen3vl-cuwm.toml \
-  --tasks evaluation_examples/test_small.json
+  --tasks evaluation_examples/small.json
 ```
+
+### Selection input
+
+`selection_input` selects what the selector sees for each candidate besides its tool call,
+which covers the Text-only (`Δ_i(t)`), Image-only (`s_i(t+1)`), and Image+Text cells of the
+proposal and the two controls without a world model of
+[arXiv:2610.24372](https://arxiv.org/abs/2610.24372). The `none` control is the proposer top-1:
+the same generation prompt, with the first valid candidate executed.
+
+| Value          | CUWM stages run    | Selector input per candidate          | Requests per step with `N` candidates |
+| -------------- | ------------------ | ------------------------------------- | ------------------------------------- |
+| `"image"`      | textual and visual | `s_i(t+1)`                            | `N + 2` completions, `N` image edits  |
+| `"text"`       | textual            | `Δ_i(t)`                              | `N + 2` completions                   |
+| `"image_text"` | textual and visual | `Δ_i(t)` and `s_i(t+1)`               | `N + 2` completions, `N` image edits  |
+| `"actions"`    | none               | the tool call only (direct evaluator) | 2 completions                         |
+| `"none"`       | none               | no selection, the first candidate     | 1 completion                          |
+
+With `image`, the prompts are unchanged from earlier versions. The other values adapt the
+option list, the simulation note, and the analysis instructions of the selection prompt to
+the predictions shown. With `actions` and `none`, `cuwm_config` is not loaded, so no image
+endpoint is needed, and an EVU belief tracker updates without verification because the
+executed action has no prediction.
+
+### Active belief
+
+With `belief_config`, each step first initializes or updates a belief about state that the
+screenshot does not show, from the previously executed action and the current screenshot,
+and passes it to the generation and selection prompts and to every CUWM textual prediction.
+Candidate simulations never change the belief. Without `belief_config` the prompts and
+requests are unchanged. The [belief README](../../belief/README.md) describes the modes,
+the LoRA setup, and the ablations.
+[`config/agent-qwen3vl-belief.toml`](../../../config/agent-qwen3vl-belief.toml) uses the raw
+models and
+[`config/agent-qwen3vl-belief-lora.toml`](../../../config/agent-qwen3vl-belief-lora.toml)
+the LoRA adapters.
 
 ## Differences from the CUWM paper
 
@@ -284,10 +341,12 @@ procedure as follows:
     paper's agent backbones are Qwen3-VL-8B, GPT-4.1-mini, GPT-4o, and
     Gemini-2.0-Flash, and its textual transition model is a separately trained
     Qwen2.5-VL-7B.
-08. **Selection input.** The selector sees each option's tool call and
+08. **Selection input.** By default the selector sees each option's tool call and
     predicted screenshot, but not its description or `Δ_i(t)`. This matches the paper's
     image-only setting, which outperformed image plus text with CUWM for all four
-    agents in Table 5. The transitions are only recorded in the returned trace.
+    agents in Table 5. The transitions are then only recorded in the returned trace.
+    `selection_input` switches to the text-only or image plus text setting, or to a
+    control without the world model.
 09. **Goal in simulation.** The task instruction is not passed to CUWM, so
     `Δ_i(t)` depends only on `s(t)` and `a_i(t)`. Appendix A.4.1 states that the
     instruction is passed to the textual model, although the published

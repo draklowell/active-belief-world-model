@@ -2,15 +2,16 @@ import argparse
 import json
 import sys
 import tomllib
+from contextlib import suppress
 from pathlib import Path
 from types import ModuleType
 from typing import cast
 from unittest.mock import MagicMock, call
 
-import mlflow
 import pytest
 
 from agents.base import Agent
+from experiment_log import ExperimentLog, TaskLog
 from scripts import benchmark
 
 AGENT_CONFIG_TOML = """model = "qwen3-vl"
@@ -65,8 +66,6 @@ def settings(args: argparse.Namespace) -> benchmark.SettingsDict:
             "headless": args.headless,
             "enable_proxy": args.enable_proxy,
             "password": args.password,
-            "mlflow_tracking_uri": args.mlflow,
-            "mlflow_enabled": args.mlflow != "disabled",
         },
     )
 
@@ -89,8 +88,28 @@ def args(tmp_path: Path) -> argparse.Namespace:
         enable_proxy=True,
         experiment_name=None,
         experiment_tags=[],
-        mlflow="disabled",
+        output_dir=tmp_path / "experiments",
+        resume=None,
     )
+
+
+@pytest.fixture
+def experiment(tmp_path: Path) -> ExperimentLog:
+    """Provide an experiment log in a temporary directory."""
+    return ExperimentLog(tmp_path / "experiment")
+
+
+def read_spans(task_log: TaskLog) -> list[dict]:
+    """Read the finished spans of a task.
+
+    Args:
+        task_log: Log of the task.
+
+    Returns:
+        Span records in completion order.
+    """
+    lines = (task_log.directory / "spans.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines]
 
 
 @pytest.fixture
@@ -204,7 +223,11 @@ def test_load_agent_class_requires_dotted_path() -> None:
 
 
 def test_run_task_tracks_actions_and_stops_when_done(
-    args: argparse.Namespace, env: MagicMock, task: dict, settings: benchmark.SettingsDict
+    args: argparse.Namespace,
+    env: MagicMock,
+    task: dict,
+    settings: benchmark.SettingsDict,
+    experiment: ExperimentLog,
 ) -> None:
     """Preserve action steps and stop as soon as the environment marks the task complete."""
     agent = DummyAgent({"actions": ["pyautogui.click()", "DONE", "unused"]})
@@ -212,30 +235,51 @@ def test_run_task_tracks_actions_and_stops_when_done(
         ({"screenshot": b"clicked"}, 0, False, {}),
         ({"screenshot": b"done"}, 0, True, {"done": True}),
     ]
-    mlflow.tracing.disable()
-    result = benchmark.run_task(agent, env, task, settings)
-    assert result["score"] == 1.0
-    assert result["domain"] == "chrome"
-    assert result["task_id"] == "task-1"
-    assert result["steps"] == 1
+    with experiment.start_task("chrome", "task-1") as task_log:
+        result = benchmark.run_task(agent, env, task, settings, task_log)
+    assert result == {"score": 1.0, "steps": 1}
     env.reset.assert_called_once_with(task_config=task)
     assert env.step.call_args_list == [
         call("pyautogui.click()", 0.25),
         call("DONE", 0.25),
     ]
     env.controller.start_recording.assert_called_once_with()
-    env.controller.end_recording.assert_called_once()
+    env.controller.end_recording.assert_called_once_with(str(task_log.directory / "recording.mp4"))
     env.evaluate.assert_called_once_with()
 
 
+def test_run_task_records_span_tree_with_shared_images(
+    env: MagicMock, task: dict, settings: benchmark.SettingsDict, experiment: ExperimentLog
+) -> None:
+    """Record the nested span tree and store each distinct screenshot once."""
+    with experiment.start_task("chrome", "task-1") as task_log:
+        benchmark.run_task(DummyAgent(AGENT_CONFIG), env, task, settings, task_log)
+    spans = {record["name"]: record for record in read_spans(task_log)}
+    assert list(spans) == ["reset", "predict", "action_1", "step_1", "record_video"]
+    assert spans["reset"]["parent_id"] is None
+    assert spans["predict"]["parent_id"] == spans["step_1"]["span_id"]
+    assert spans["action_1"]["parent_id"] == spans["step_1"]["span_id"]
+    assert spans["predict"]["outputs"] == {"response": "response", "actions": ["DONE"]}
+    initial_image = spans["reset"]["outputs"]["observation"]
+    assert spans["predict"]["inputs"]["observation"] == initial_image
+    assert (experiment.root / initial_image["image"]).read_bytes() == b"initial"
+    assert spans["action_1"]["outputs"]["observation"] != initial_image
+    assert len(list((experiment.root / "images").iterdir())) == 2
+    assert spans["record_video"]["outputs"] == {"video": "recording.mp4"}
+
+
 def test_run_task_respects_prediction_limit(
-    args: argparse.Namespace, env: MagicMock, task: dict, settings: benchmark.SettingsDict
+    args: argparse.Namespace,
+    env: MagicMock,
+    task: dict,
+    settings: benchmark.SettingsDict,
+    experiment: ExperimentLog,
 ) -> None:
     """Evaluate after the prediction budget is exhausted."""
     env.step.return_value = ({"screenshot": b"step"}, 0, False, {})
     agent = DummyAgent({"actions": ["WAIT"]})
-    mlflow.tracing.disable()
-    benchmark.run_task(agent, env, task, settings)
+    with experiment.start_task("chrome", "task-1") as task_log:
+        benchmark.run_task(agent, env, task, settings, task_log)
     assert env.step.call_count == args.max_steps
     env.evaluate.assert_called_once_with()
 
@@ -246,14 +290,20 @@ def test_run_task_ends_recording_on_error(
     env: MagicMock,
     task: dict,
     settings: benchmark.SettingsDict,
+    experiment: ExperimentLog,
     failing_method: str,
 ) -> None:
     """Close recordings without marking failed tasks complete."""
     getattr(env, failing_method).side_effect = RuntimeError("failed")
-    mlflow.tracing.disable()
-    with pytest.raises(RuntimeError, match="failed"):
-        benchmark.run_task(DummyAgent(AGENT_CONFIG), env, task, settings)
+    with (
+        pytest.raises(RuntimeError, match="failed"),
+        experiment.start_task("chrome", "task-1") as task_log,
+    ):
+        benchmark.run_task(DummyAgent(AGENT_CONFIG), env, task, settings, task_log)
     env.controller.end_recording.assert_called_once()
+    task_record = json.loads((task_log.directory / "task.json").read_text(encoding="utf-8"))
+    assert task_record["status"] == "ERROR"
+    assert "RuntimeError: failed" in task_record["error"]
 
 
 @pytest.mark.parametrize("provider_name", ["docker", "aws"])
@@ -264,8 +314,9 @@ def test_run_tasks_reuses_environment_and_continues_after_error(
     monkeypatch: pytest.MonkeyPatch,
     provider_name: str,
     settings: benchmark.SettingsDict,
+    experiment: ExperimentLog,
 ) -> None:
-    """Reuse the VM and keep successful task results while logging task failures."""
+    """Reuse the VM and record each task's result or error in its task.json."""
     environment_class = MagicMock(return_value=env)
     monkeypatch.setattr(benchmark, "DesktopEnv", environment_class)
     aws_module = ModuleType("desktop_env.providers.aws.manager")
@@ -276,14 +327,18 @@ def test_run_tasks_reuses_environment_and_continues_after_error(
     settings["provider_name"] = provider_name
 
     env.reset.side_effect = [RuntimeError("task setup failed"), {"screenshot": b"initial"}]
-    task_results = benchmark.run_tasks(
+    benchmark.run_tasks(
         settings,
         DummyAgent,
         AGENT_CONFIG,
         [("chrome", "failed", task), ("chrome", "passed", task)],
-        "test-experiment",
+        experiment.root,
     )
-    assert [result["score"] for result in task_results] == [1.0]
+    failed, passed = experiment.read_task_records()
+    assert (failed["task_id"], failed["status"]) == ("failed", "ERROR")
+    assert "score" not in failed
+    assert (passed["task_id"], passed["status"]) == ("passed", "OK")
+    assert (passed["score"], passed["steps"]) == (1.0, 1)
     environment_class.assert_called_once_with(
         provider_name=provider_name,
         region="us-east-1",
@@ -312,9 +367,6 @@ def test_main_distributes_tasks_across_workers(
     monkeypatch.setattr(benchmark, "parse_args", lambda: args)
     executor_class = MagicMock()
     executor = executor_class.return_value.__enter__.return_value
-    executor.submit.return_value.result.return_value = [
-        {"domain": "chrome", "task_id": "a", "score": 1.0, "steps": 1}
-    ]
     monkeypatch.setattr(benchmark, "ProcessPoolExecutor", executor_class)
     benchmark.main()
     assert executor_class.call_args.kwargs["max_workers"] == 2
@@ -325,6 +377,170 @@ def test_main_distributes_tasks_across_workers(
     assert submissions[0].args[1] is not None
     assert submissions[0].args[2] is DummyAgent
     assert submissions[0].args[3] == AGENT_CONFIG
+    experiment_root = submissions[0].args[5]
+    assert experiment_root.parent == args.output_dir
+    metadata = json.loads((experiment_root / "experiment.json").read_text(encoding="utf-8"))
+    assert metadata["tags"] == {"agent": args.agent_path}
+    assert metadata["tasks"] == {"chrome": ["a", "b", "c"]}
+    summary = json.loads((experiment_root / "summary.json").read_text(encoding="utf-8"))
+    assert summary["metrics"]["num_tasks"] == 3
+    assert summary["metrics"]["num_missing"] == 3
+    assert [result["task_id"] for result in summary["task_results"]] == ["a", "b", "c"]
+
+
+def write_task_files(args: argparse.Namespace, task_ids: list[str]) -> None:
+    """Write the agent configuration, a chrome manifest, and its task definitions.
+
+    Args:
+        args: Benchmark arguments whose agent configuration and manifest paths are written.
+        task_ids: Task identifiers listed in the manifest.
+    """
+    args.agent_config.write_text(AGENT_CONFIG_TOML)
+    args.tasks.write_text(json.dumps({"chrome": task_ids}))
+    task_dir = args.tasks.parent / "examples/chrome"
+    task_dir.mkdir(parents=True, exist_ok=True)
+    for task_id in task_ids:
+        (task_dir / f"{task_id}.json").write_text(json.dumps({"id": task_id, "snapshot": "chrome"}))
+
+
+def record_task(experiment: ExperimentLog, task_id: str, result: dict | None) -> None:
+    """Record a finished task, or a failed task when no result is given.
+
+    Args:
+        experiment: Experiment that receives the task record.
+        task_id: Identifier of the recorded task.
+        result: Score and steps of a finished task, or None to record a failure.
+    """
+    with suppress(RuntimeError), experiment.start_task("chrome", task_id) as task_log:
+        if result is None:
+            raise RuntimeError("failed")
+        task_log.result = result
+
+
+def read_summary(experiment_root: Path) -> dict:
+    """Read the summary of an experiment.
+
+    Args:
+        experiment_root: Experiment directory containing `summary.json`.
+
+    Returns:
+        Summary with metrics and per-task results.
+    """
+    return json.loads((experiment_root / "summary.json").read_text(encoding="utf-8"))
+
+
+def test_write_experiment_summary_scores_failed_and_missing_tasks_as_zero(
+    experiment: ExperimentLog,
+) -> None:
+    """Average the score over the whole manifest and the steps over completed tasks."""
+    record_task(experiment, "a", {"score": 1.0, "steps": 4})
+    record_task(experiment, "b", None)
+    benchmark.write_experiment_summary(
+        experiment, [("chrome", "a"), ("multi_apps", "b"), ("os", "c")]
+    )
+    summary = read_summary(experiment.root)
+    assert summary["metrics"] == {
+        "average_score": pytest.approx(1 / 3),
+        "average_steps": 4.0,
+        "minimum_steps": 4,
+        "num_tasks": 3,
+        "num_completed": 1,
+        "num_failed": 1,
+        "num_missing": 1,
+    }
+    assert [
+        (result["domain"], result["status"], result["score"]) for result in summary["task_results"]
+    ] == [("chrome", "OK", 1.0), ("multi_apps", "ERROR", 0.0), ("os", "MISSING", 0.0)]
+
+
+def test_write_experiment_summary_without_finished_tasks(experiment: ExperimentLog) -> None:
+    """Report zero metrics instead of failing when no task finished."""
+    record_task(experiment, "a", None)
+    benchmark.write_experiment_summary(experiment, [("chrome", "a"), ("chrome", "b")])
+    metrics = read_summary(experiment.root)["metrics"]
+    assert metrics["average_score"] == 0.0
+    assert metrics["average_steps"] == 0.0
+    assert metrics["minimum_steps"] == 0
+    assert (metrics["num_failed"], metrics["num_missing"]) == (1, 1)
+
+
+def test_main_summarizes_after_worker_failure(
+    args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the summary when a worker process stops, counting its tasks as missing."""
+    write_task_files(args, ["a", "b"])
+    monkeypatch.setattr(benchmark, "parse_args", lambda: args)
+    executor_class = MagicMock()
+    executor = executor_class.return_value.__enter__.return_value
+    executor.submit.return_value.result.side_effect = RuntimeError("worker crashed")
+    monkeypatch.setattr(benchmark, "ProcessPoolExecutor", executor_class)
+    benchmark.main()
+    (experiment_root,) = args.output_dir.iterdir()
+    assert read_summary(experiment_root)["metrics"]["num_missing"] == 2
+
+
+def test_main_resume_runs_only_unfinished_tasks(
+    args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rerun failed and missing tasks of an experiment and summarize all its tasks."""
+    write_task_files(args, ["a", "b", "c"])
+    monkeypatch.setattr(benchmark, "parse_args", lambda: args)
+    executor_class = MagicMock()
+    monkeypatch.setattr(benchmark, "ProcessPoolExecutor", executor_class)
+    benchmark.main()
+    (experiment_root,) = args.output_dir.iterdir()
+    experiment = ExperimentLog(experiment_root)
+    record_task(experiment, "a", {"score": 1.0, "steps": 2})
+    record_task(experiment, "b", None)
+
+    args.resume = experiment_root
+    executor = executor_class.return_value.__enter__.return_value
+    executor.reset_mock()
+    benchmark.main()
+    (submission,) = executor.submit.call_args_list
+    assert [task_id for _, task_id, _ in submission.args[4]] == ["b", "c"]
+    assert submission.args[5] == experiment_root
+    assert list(args.output_dir.iterdir()) == [experiment_root]
+    metrics = read_summary(experiment_root)["metrics"]
+    assert (metrics["num_completed"], metrics["num_failed"], metrics["num_missing"]) == (1, 1, 1)
+
+
+def test_main_resume_skips_workers_when_all_tasks_finished(
+    args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rewrite the summary without starting environments when nothing is left to run."""
+    write_task_files(args, ["a"])
+    monkeypatch.setattr(benchmark, "parse_args", lambda: args)
+    executor_class = MagicMock()
+    monkeypatch.setattr(benchmark, "ProcessPoolExecutor", executor_class)
+    benchmark.main()
+    (experiment_root,) = args.output_dir.iterdir()
+    record_task(ExperimentLog(experiment_root), "a", {"score": 0.5, "steps": 3})
+
+    args.resume = experiment_root
+    executor_class.reset_mock()
+    benchmark.main()
+    executor_class.assert_not_called()
+    assert read_summary(experiment_root)["metrics"]["average_score"] == 0.5
+
+
+def test_main_resume_rejects_changed_run(
+    args: argparse.Namespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse to mix results of different settings in one experiment."""
+    write_task_files(args, ["a"])
+    monkeypatch.setattr(benchmark, "parse_args", lambda: args)
+    executor_class = MagicMock()
+    monkeypatch.setattr(benchmark, "ProcessPoolExecutor", executor_class)
+    benchmark.main()
+    (experiment_root,) = args.output_dir.iterdir()
+
+    args.resume = experiment_root
+    args.max_steps = 50
+    executor_class.reset_mock()
+    with pytest.raises(ValueError, match="settings differ"):
+        benchmark.main()
+    executor_class.assert_not_called()
 
 
 def test_main_skips_environment_for_empty_manifest(

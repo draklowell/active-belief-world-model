@@ -1,6 +1,6 @@
 transitions = "data/interim/cuwm/sample.parquet"
 images_dir = "data/raw/agentnet/images"
-server_config = "config/server-cuwm-smoke-l4.json"
+server_config = "config/inference-server-cuwm-smoke-l4.toml"
 workers = 8
 
 [text_model]

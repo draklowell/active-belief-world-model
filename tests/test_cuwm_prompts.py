@@ -207,7 +207,12 @@ def test_prompt_loading_is_independent_of_working_directory(
         assert hashlib.sha256(render_paper_reference(name).encode()).hexdigest() == digest
 
 
-DESKTOP_CONTEXT = {"image": "{image}", "action": "{action}", "gui_description": "{gui_description}"}
+DESKTOP_CONTEXT = {
+    "image": "{image}",
+    "action": "{action}",
+    "gui_description": "{gui_description}",
+    "belief": None,
+}
 
 
 def test_desktop_transition_keeps_the_paper_instructions_without_an_application() -> None:
@@ -231,6 +236,23 @@ def test_desktop_transition_keeps_the_paper_instructions_without_an_application(
     assert "Action:\n```json\n{action}\n```\n" in desktop_prompt
 
 
+def test_desktop_transition_adds_only_the_belief_sections() -> None:
+    """Insert the belief input, its usage rule, and its value without changing other text."""
+    stateless = render("cuwm-qwen3vl/textual_state_transition.j2", **DESKTOP_CONTEXT)
+    conditioned = render(
+        "cuwm-qwen3vl/textual_state_transition.j2",
+        **DESKTOP_CONTEXT | {"belief": '[{"entity": "clipboard"}]'},
+    )
+    assert "belief" not in stateless.lower()
+    assert (
+        '{gui_description}\n\nBelief About Environment State:\n[{"entity": "clipboard"}]\n\n---'
+        in conditioned
+    )
+    added_lines = set(conditioned.splitlines()) - set(stateless.splitlines())
+    assert len(added_lines) == 4
+    assert set(stateless.splitlines()) <= set(conditioned.splitlines())
+
+
 @pytest.mark.parametrize("missing", DESKTOP_CONTEXT)
 def test_desktop_transition_requires_every_slot(missing: str) -> None:
     """Reject a missing transition slot through Jinja2 StrictUndefined."""
@@ -245,6 +267,7 @@ ANNOTATION_CONTEXT = {
     "action": '{"name": "left_click", "arguments": {"coordinate": [44, 117]}}',
     "gui_description": "Click the back button in the browser's navigation bar.",
     "next_observation": None,
+    "belief": None,
 }
 
 
@@ -260,6 +283,7 @@ def test_annotation_quotes_the_complete_world_model_prompt() -> None:
         image=ANNOTATION_CONTEXT["image"],
         action=ANNOTATION_CONTEXT["action"],
         gui_description=ANNOTATION_CONTEXT["gui_description"],
+        belief=ANNOTATION_CONTEXT["belief"],
     )
     prompt = render_annotation()
     assert f"World model prompt:\n<<<\n{world_model_prompt}\n>>>\n\nLabelling rules:\n" in prompt

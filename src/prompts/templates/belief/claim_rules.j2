@@ -1,0 +1,15 @@
+Represent the belief as atomic claims. Each claim states one fact as an entity, an attribute, and a value, for example entity "clipboard", attribute "contents", value "Cells A1:C10 from report.ods".
+
+Rules for claims:
+- Use short, generic entity names, such as "desktop", "clipboard", "application:LibreOffice Calc", "window:report.ods", "document:report.odt", "file:/home/user/report.odt", "selection", or "setting:<name>".
+- "certainty" must be one of:
+  - "certain": directly visible in a screenshot, or strongly confirmed.
+  - "likely": a well-founded indirect inference, such as the clipboard contents after pressing Ctrl+C on a visible selection.
+  - "uncertain": weak or conflicting evidence.
+  - "unknown": the information is missing.
+- "evidence" names what supports the claim. Its "source" must be one of:
+  - "observation": seen in a screenshot.
+  - "executed_action": an effect of the executed action that cannot be seen in a screenshot.
+  - "verification": a predicted change that the screenshots confirm.
+- Never record a predicted or intended outcome as a fact unless the screenshots confirm it.
+- Distinguish what is observed from what is inferred, and lower the certainty of inferences.

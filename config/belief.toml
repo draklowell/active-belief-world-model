@@ -1,0 +1,6 @@
+mode = "evu"
+model = "qwen3-vl"
+max_tokens = 2048
+temperature = 0.0
+api_key_env = "OPENAI_API_KEY"
+timeout = 120.0

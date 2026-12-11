@@ -1,4 +1,3 @@
-import dataclasses
 import json
 import logging
 import os
@@ -6,6 +5,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 logging.basicConfig(
     level=logging.INFO,
@@ -15,110 +15,45 @@ logging.basicConfig(
     force=True,
 )
 
-
-@dataclasses.dataclass
-class ServerConfig:
-    """Configuration for the vLLM + Tailscale inference server.
-
-    Attributes:
-        hostname: Tailscale hostname to advertise.
-        model: Hugging Face model identifier to serve.
-        served_model_name: API alias exposed by the OpenAI-compatible endpoint.
-        port: Port the inference server listens on.
-        host: Bind address for the inference server.
-        max_model_len: Maximum context length in tokens.
-        tensor_parallel_size: Number of GPUs for tensor parallelism.
-        socks5_port: SOCKS5 proxy port exposed by tailscaled.
-        skip_install: Skip dependency installation steps when True.
-        enforce_eager: Whether to enforce eager execution in vLLM (may reduce memory usage).
-        revision: Hugging Face commit of the model to serve, or None for the latest.
-        limit_mm_per_prompt: Maximum items per modality in one request, such as
-            {"image": 2}, or None for the vLLM default.
-    """
-
-    hostname: str
-    model: str
-    served_model_name: str
-    port: int = 8000
-    host: str = "0.0.0.0"
-    max_model_len: int = 16384
-    tensor_parallel_size: int = 1
-    socks5_port: int = 1055
-    skip_install: bool = False
-    enforce_eager: bool = True
-    revision: str | None = None
-    limit_mm_per_prompt: dict[str, int] | None = None
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "ServerConfig":
-        """Construct a ServerConfig from a dictionary, ignoring unknown keys.
-
-        Args:
-            data: Mapping of config field names to values.
-
-        Returns:
-            A populated ServerConfig instance with defaults for omitted fields.
-        """
-        known = {f.name for f in dataclasses.fields(cls)}
-        return cls(**{k: v for k, v in data.items() if k in known})
+KERNEL_SETTINGS: str = "{}"
+SERVE_SCRIPT: str = ""
+SERVE_SCRIPT_PATH = Path("serve.py")
 
 
-@dataclasses.dataclass
-class ServerSecrets:
-    """Secrets required for inference server services.
-
-    Attributes:
-        tailscale_auth_key: Tailscale auth key for login.
-        hf_token: Hugging Face token for model downloads.
-    """
-
-    tailscale_auth_key: str = ""
-    hf_token: str = ""
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "ServerSecrets":
-        """Construct a ServerSecrets from a dictionary, ignoring unknown keys.
-
-        Args:
-            data: Mapping of secret field names to values.
-
-        Returns:
-            A populated ServerSecrets instance.
-        """
-        known = {f.name for f in dataclasses.fields(cls)}
-        return cls(**{k: v for k, v in data.items() if k in known})
-
-
-CONFIG_JSON: str = """{}"""
-SECRETS_JSON: str = """{}"""
-
-
-def load_config() -> ServerConfig:
-    """Load embedded server configuration.
+def load_kernel_settings() -> dict:
+    """Load the settings embedded by `scripts/host_inference_server.py`.
 
     Returns:
-        A ServerConfig instance parsed from the embedded CONFIG_JSON string.
+        Mapping with the Tailscale `hostname` and `tailscale_auth_key`, the `vllm_version` to
+        install, and the `server_environment` mapping read by `serve.py`.
     """
-    data = json.loads(CONFIG_JSON)
-    if not data:
+    settings = json.loads(KERNEL_SETTINGS)
+    if not settings or not SERVE_SCRIPT:
         raise RuntimeError(
-            "Embedded CONFIG_JSON is empty. Run through host_inference_server.py to embed config."
+            "Embedded settings are empty. Run through host_inference_server.py to embed them."
         )
-    return ServerConfig.from_dict(data)
+    return settings
 
 
-def load_secrets() -> ServerSecrets:
-    """Load embedded server secrets.
+def install_vllm(vllm_version: str) -> None:
+    """Install vLLM, vLLM-Omni, and the server runtime dependency with pip.
 
-    Returns:
-        A ServerSecrets instance parsed from the embedded SECRETS_JSON string.
+    Args:
+        vllm_version: Version shared by the `vllm` and `vllm-omni` packages.
     """
-    data = json.loads(SECRETS_JSON)
-    if not data:
-        raise RuntimeError(
-            "Embedded SECRETS_JSON is empty. Run through host_inference_server.py to embed secrets."
-        )
-    return ServerSecrets.from_dict(data)
+    logging.getLogger("install").info("Installing vllm and vllm-omni %s...", vllm_version)
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            f"vllm=={vllm_version}",
+            f"vllm-omni=={vllm_version}",
+            "python-decouple==3.8",
+        ],
+        check=True,
+    )
 
 
 class TailscaleManager:
@@ -248,239 +183,27 @@ class TailscaleManager:
         return self._thread is not None and self._thread.is_alive()
 
 
-class VLLMManager:
-    """Manages vLLM installation and the inference server process.
-
-    The inference server is started once. If the vLLM process exits for any reason,
-    the manager signals the caller via the provided stop event rather than restarting.
-
-    Attributes:
-        model: The Hugging Face model identifier to serve.
-        served_model_name: The name exposed by the OpenAI-compatible API.
-        hf_token: The Hugging Face token set when launching the vLLM subprocess.
-        tensor_parallel_size: Number of GPUs used for tensor parallelism.
-        port: The port the inference server listens on.
-        host: The host address the inference server binds to.
-        max_model_len: The maximum sequence length in tokens.
-        enforce_eager: Whether to enforce eager execution in vLLM (may reduce memory usage).
-        revision: The Hugging Face commit of the model, or None for the latest.
-        limit_mm_per_prompt: Maximum items per modality in one request, or None for the default.
-
-    Args:
-        model: The Hugging Face model identifier.
-        served_model_name: The alias exposed via the API.
-        hf_token: Hugging Face token for authenticated model downloads.
-        tensor_parallel_size: Number of GPUs for tensor parallelism.
-        port: Port number for the inference server.
-        host: Bind address for the inference server.
-        max_model_len: Maximum context length in tokens.
-        enforce_eager: Whether to enforce eager execution in vLLM (may reduce memory usage).
-        revision: Hugging Face commit of the model, or None for the latest.
-        limit_mm_per_prompt: Maximum items per modality in one request, such as {"image": 2},
-            or None for the vLLM default.
-    """
-
-    model: str
-    served_model_name: str
-    hf_token: str
-    tensor_parallel_size: int
-    port: int
-    host: str
-    max_model_len: int
-    enforce_eager: bool
-    revision: str | None
-    limit_mm_per_prompt: dict[str, int] | None
-
-    def __init__(
-        self,
-        model: str,
-        served_model_name: str,
-        hf_token: str,
-        tensor_parallel_size: int = 1,
-        port: int = 8000,
-        host: str = "0.0.0.0",
-        max_model_len: int = 16384,
-        enforce_eager: bool = True,
-        revision: str | None = None,
-        limit_mm_per_prompt: dict[str, int] | None = None,
-    ) -> None:
-        self.model = model
-        self.served_model_name = served_model_name
-        self.hf_token = hf_token
-        self.tensor_parallel_size = tensor_parallel_size
-        self.port = port
-        self.host = host
-        self.max_model_len = max_model_len
-        self.enforce_eager = enforce_eager
-        self.revision = revision
-        self.limit_mm_per_prompt = limit_mm_per_prompt
-        self._log = logging.getLogger("VLLMManager")
-        self._process: subprocess.Popen | None = None
-        self._managed_thread: threading.Thread | None = None
-
-    def install(self) -> None:
-        """Install vllm and vllm-omni via pip."""
-        self._log.info("Installing vllm and vllm-omni...")
-        process = subprocess.Popen(
-            ["pip", "install", "vllm==0.30.0", "vllm-omni==0.30.0"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        if process.stdout is not None:
-            for line in process.stdout:
-                self._log.info("%s", line.rstrip())
-        if process.wait() != 0:
-            raise subprocess.CalledProcessError(process.returncode, process.args)
-        self._log.info("vllm and vllm-omni installed successfully.")
-
-    def build_serve_command(self) -> list[str]:
-        """Build the `vllm serve` command line, omitting options left at their vLLM defaults.
-
-        Returns:
-            Program name and arguments of the vLLM server process.
-        """
-        command = [
-            "vllm",
-            "serve",
-            self.model,
-            "--port",
-            str(self.port),
-            "--host",
-            self.host,
-            "--max-model-len",
-            str(self.max_model_len),
-            "--served-model-name",
-            self.served_model_name,
-            "--tensor-parallel-size",
-            str(self.tensor_parallel_size),
-        ]
-        if self.enforce_eager:
-            command.append("--enforce-eager")
-        if self.revision is not None:
-            command.extend(["--revision", self.revision])
-        if self.limit_mm_per_prompt is not None:
-            command.extend(["--limit-mm-per-prompt", json.dumps(self.limit_mm_per_prompt)])
-        return command
-
-    def _stream_logs(self, process: subprocess.Popen) -> None:
-        if process.stdout is None:
-            return
-        for line in process.stdout:
-            self._log.info("[vllm] %s", line.decode(errors="replace").rstrip())
-
-    def _run(self, external_stop_event: threading.Event) -> None:
-        self._log.info(
-            "Starting vLLM inference server: model=%s, host=%s, port=%d, tensor_parallel_size=%d",
-            self.model,
-            self.host,
-            self.port,
-            self.tensor_parallel_size,
-        )
-
-        self._process = subprocess.Popen(
-            self.build_serve_command(),
-            env={**os.environ, "VLLM_TORCH_COMPILE": "0", "HF_TOKEN": self.hf_token},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        self._log.info("vLLM server started (pid=%d).", self._process.pid)
-
-        log_thread = threading.Thread(
-            target=self._stream_logs,
-            args=(self._process,),
-            daemon=True,
-        )
-        log_thread.start()
-
-        return_code = self._process.wait()
-        self._log.error(
-            "vLLM server exited unexpectedly with code %d. Signalling shutdown.", return_code
-        )
-        external_stop_event.set()
-
-    def start(self, external_stop_event: threading.Event) -> None:
-        """Start the vLLM inference server in a background thread.
-
-        Args:
-            external_stop_event: Event set when vLLM exits, signalling the caller to shut down.
-        """
-        self._managed_thread = threading.Thread(
-            target=self._run,
-            args=(external_stop_event,),
-            name="VLLMManager",
-            daemon=True,
-        )
-        self._managed_thread.start()
-        self._log.info("VLLMManager thread started.")
-
-    def stop(self) -> None:
-        """Terminate the vLLM inference server if it is running."""
-        self._log.info("Stopping VLLMManager...")
-        if self._process is not None and self._process.poll() is None:
-            self._process.terminate()
-            try:
-                self._process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                self._log.warning("vLLM did not exit cleanly, killing it.")
-                self._process.kill()
-        if self._managed_thread is not None:
-            self._managed_thread.join()
-        self._log.info("VLLMManager stopped.")
-
-    def is_alive(self) -> bool:
-        """Return whether the vLLM server thread is still running."""
-        return self._managed_thread is not None and self._managed_thread.is_alive()
-
-
 def main() -> None:
-    """Load config and secrets, start Tailscale and vLLM in parallel, and wait for shutdown."""
+    """Install the servers, join the tailnet, and run `serve.py` until it exits."""
     log = logging.getLogger("main")
-    config = load_config()
-    secrets = load_secrets()
-    log.info(
-        "Loaded config: model=%s, hostname=%s, tensor_parallel_size=%d",
-        config.model,
-        config.hostname,
-        config.tensor_parallel_size,
-    )
-
+    settings = load_kernel_settings()
     tailscale = TailscaleManager(
-        hostname=config.hostname,
-        auth_key=secrets.tailscale_auth_key,
-        socks5_port=config.socks5_port,
+        hostname=settings["hostname"], auth_key=settings["tailscale_auth_key"]
     )
-    vllm = VLLMManager(
-        model=config.model,
-        served_model_name=config.served_model_name,
-        hf_token=secrets.hf_token,
-        tensor_parallel_size=config.tensor_parallel_size,
-        port=config.port,
-        host=config.host,
-        max_model_len=config.max_model_len,
-        enforce_eager=config.enforce_eager,
-        revision=config.revision,
-        limit_mm_per_prompt=config.limit_mm_per_prompt,
-    )
-
-    if not config.skip_install:
-        tailscale.install()
-        vllm.install()
-
-    shutdown_event = threading.Event()
+    tailscale.install()
+    install_vllm(settings["vllm_version"])
+    SERVE_SCRIPT_PATH.write_text(SERVE_SCRIPT)
 
     tailscale.start()
-    time.sleep(3)
-    vllm.start(external_stop_event=shutdown_event)
-
-    log.info("Both services running. Waiting for shutdown signal...")
     try:
-        shutdown_event.wait()
+        result = subprocess.run(
+            [sys.executable, str(SERVE_SCRIPT_PATH)],
+            env={**os.environ, **settings["server_environment"]},
+        )
+        log.error("serve.py exited with code %d.", result.returncode)
     except KeyboardInterrupt:
         log.info("KeyboardInterrupt received, shutting down...")
     finally:
-        log.info("Initiating shutdown sequence...")
-        vllm.stop()
         tailscale.stop()
         log.info("Shutdown complete.")
 

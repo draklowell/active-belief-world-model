@@ -1,0 +1,10 @@
+output_dir = "data/processed/cuwm_export_edit"
+image_root = "data/raw/cuwm"
+
+[source]
+format = "cuwm_export"
+export_root = "data/raw/cuwm_updated"
+trajectories = "data/raw/agentnet/agentnet_ubuntu_5k.jsonl"
+image_variant = "edit"
+source_name = "xlangai/AgentNet@d76ee50a63fad81cfdbe576416757d7c2091ed50"
+label_source = "CUWM Drive export 1qAukONcni83d8MU8hphprCbw8fJbfp66"

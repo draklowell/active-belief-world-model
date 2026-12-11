@@ -1,6 +1,6 @@
 transitions = "data/interim/cuwm/sample.parquet"
 images_dir = "data/raw/agentnet/images"
-server_config = "config/server-cuwm-teacher-qwen35.json"
+server_config = "config/inference-server-cuwm-teacher-qwen35.toml"
 workers = 8
 
 [text_model]

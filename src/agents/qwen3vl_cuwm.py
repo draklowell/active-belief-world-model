@@ -2,6 +2,7 @@ import base64
 import json
 import logging
 import re
+from dataclasses import asdict
 
 import jsonschema
 import openai
@@ -16,13 +17,21 @@ from agents.qwen3vl_common import (
     process_image,
     request_chat_completion,
 )
+from belief.config import build_belief_tracker, load_belief_config
+from belief.state import BeliefState
+from belief.tracker import ExecutedTransition
 from prompts import render
+from world_models.backends.openai_text import TruncatedResponseError
 from world_models.config import build_cuwm, load_cuwm_config
+from world_models.cuwm import CUWM
 
 logger = logging.getLogger(__name__)
 
 PROMPT_SET = "cuwm-qwen3vl"
 RELATIVE_COORDINATE_SPACE = (1000, 1000)
+BELIEF_TARGETS = ("policy", "world_model")
+SIMULATED_SELECTION_INPUTS = ("image", "text", "image_text")
+SELECTION_INPUTS = (*SIMULATED_SELECTION_INPUTS, "actions", "none")
 REQUIRED_ARGUMENTS = {
     "key": ["keys"],
     "type": ["text"],
@@ -53,16 +62,21 @@ def build_option_schema(computer_use_tool: dict, coordinate_space: tuple[int, in
         JSON schema (draft 2020-12) of an option with `thoughts`, `action`, and `tool_call`.
     """
     parameters = computer_use_tool["function"]["parameters"]["properties"]
+    coordinate_constraints = {
+        "prefixItems": [
+            {"type": "number", "minimum": 0, "exclusiveMaximum": bound}
+            for bound in coordinate_space
+        ],
+        "minItems": 2,
+        "items": False,
+    }
     argument_constraints = {
         "keys": {"minItems": 1, "items": {"type": "string", "pattern": r"\S"}},
         "text": {"minLength": 1},
-        "coordinate": {
-            "prefixItems": [
-                {"type": "number", "minimum": 0, "exclusiveMaximum": bound}
-                for bound in coordinate_space
-            ],
-            "minItems": 2,
-            "items": False,
+        "coordinate": coordinate_constraints,
+        "pointer_path": {
+            "items": {"type": "array"} | coordinate_constraints,
+            "minItems": 1,
         },
         "time": {"minimum": 0},
     }
@@ -71,13 +85,22 @@ def build_option_schema(computer_use_tool: dict, coordinate_space: tuple[int, in
         "properties": {name: schema for name, schema in parameters.items() if name != "action"},
         "additionalProperties": False,
     }
-    action_requirements = [
+    action_requirements: list[dict] = [
         {
             "if": {"properties": {"name": {"const": action}}},
             "then": {"properties": {"arguments": {"required": required}}},
         }
         for action, required in REQUIRED_ARGUMENTS.items()
     ]
+    action_requirements.append(
+        {
+            "if": {"properties": {"name": {"const": "scroll"}}},
+            "then": {
+                "properties": {"arguments": {"dependentRequired": {"pointer_path": ["coordinate"]}}}
+            },
+            "else": {"properties": {"arguments": {"properties": {"pointer_path": False}}}},
+        }
+    )
     return {
         "type": "object",
         "required": ["action", "tool_call"],
@@ -104,6 +127,11 @@ class Qwen3VLCUWMAgent(Agent):
 
     Each step generates candidate tool calls, predicts each candidate's next
     screenshot with CUWM, and executes the candidate whose predicted outcome the policy selects.
+    The selection input can instead be the predicted transition text, both predictions, the
+    candidate actions alone, or nothing, which executes the first candidate.
+    With a belief configuration, the agent also tracks an active belief about the partially
+    observable environment state, updated only from executed actions and real observations, and
+    conditions the policy, the textual world model, or both on it.
 
     Attributes:
         model: Served Qwen3-VL identifier used for candidate generation and selection.
@@ -116,9 +144,19 @@ class Qwen3VLCUWMAgent(Agent):
         num_options: Number of candidate actions requested per step.
         cuwm_config: Path to the CUWM TOML configuration; its prompt_set is replaced by the
             `cuwm-qwen3vl` templates, which do not require an application name.
+        selection_input: Prediction shown to the selector for every candidate: `image`, `text`,
+            or `image_text`; `actions` selects from the candidate actions without the world
+            model, and `none` executes the first candidate without a selection request.
+        belief_config: Path to the belief tracker TOML configuration, or None to act without a
+            belief.
+        belief_targets: Components conditioned on the belief, a subset of `policy` and
+            `world_model`; an empty list tracks the belief without using it.
         actions: Executed tool calls with an action `name` and its `arguments`, one per
             completed step.
         screenshots: Base64 processed screenshots on which each executed action was taken.
+        belief: Current belief, or None before the first step or without belief tracking.
+        pending_transition: Last executed action awaiting the observation that updates the
+            belief, or None.
 
     Args:
         agent_config: Agent configuration whose keys override the keyword defaults.
@@ -130,6 +168,9 @@ class Qwen3VLCUWMAgent(Agent):
         coordinate_type: Default coordinate convention.
         num_options: Default number of candidate actions.
         cuwm_config: Default path to the CUWM TOML configuration.
+        selection_input: Default prediction shown to the selector.
+        belief_config: Default path to the belief TOML configuration.
+        belief_targets: Default components conditioned on the belief.
     """
 
     action_space: str = "pyautogui"
@@ -147,6 +188,9 @@ class Qwen3VLCUWMAgent(Agent):
         coordinate_type: str = "relative",
         num_options: int = 5,
         cuwm_config: str = "config/cuwm.toml",
+        selection_input: str = "image",
+        belief_config: str | None = None,
+        belief_targets: tuple[str, ...] = BELIEF_TARGETS,
     ) -> None:
         super().__init__(agent_config or {})
         cfg = self.config
@@ -158,20 +202,57 @@ class Qwen3VLCUWMAgent(Agent):
         self.coordinate_type = cfg.get("coordinate_type", coordinate_type)
         self.num_options = cfg.get("num_options", num_options)
         self.cuwm_config = cfg.get("cuwm_config", cuwm_config)
+        self.selection_input = cfg.get("selection_input", selection_input)
+        if self.selection_input not in SELECTION_INPUTS:
+            raise ValueError(f"selection_input must be one of {SELECTION_INPUTS}.")
+        self.belief_config = cfg.get("belief_config", belief_config)
+        self.belief_targets = tuple(cfg.get("belief_targets", belief_targets))
+        if not set(self.belief_targets) <= set(BELIEF_TARGETS):
+            raise ValueError(f"belief_targets must be a subset of {BELIEF_TARGETS}.")
         self.actions: list[dict] = []
         self.screenshots: list[str] = []
+        self.belief: BeliefState | None = None
+        self.pending_transition: ExecutedTransition | None = None
 
         self._client = openai.OpenAI(
             base_url=config("OPENAI_BASE_URL"), api_key=config("OPENAI_API_KEY")
         )
-        self._world_model = build_cuwm(
-            load_cuwm_config(self.cuwm_config) | {"prompt_set": PROMPT_SET}
+        self._world_model = (
+            build_cuwm(load_cuwm_config(self.cuwm_config) | {"prompt_set": PROMPT_SET})
+            if self.selection_input in SIMULATED_SELECTION_INPUTS
+            else None
+        )
+        self._belief_tracker = (
+            build_belief_tracker(load_belief_config(self.belief_config))
+            if self.belief_config is not None
+            else None
         )
 
     def reset(self) -> None:
-        """Reset task history after the environment has been reset."""
+        """Reset task history and belief after the environment has been reset."""
         self.actions = []
         self.screenshots = []
+        self.belief = None
+        self.pending_transition = None
+
+    def _track_belief(self, instruction: str, screenshot: bytes) -> dict:
+        if self._belief_tracker is None:
+            return {}
+        if self.belief is None:
+            self.belief, belief_trace = self._belief_tracker.initialize(screenshot, instruction)
+        elif self.pending_transition is not None:
+            self.belief, belief_trace = self._belief_tracker.update(
+                self.belief, self.pending_transition, screenshot, instruction
+            )
+            self.pending_transition = None
+        else:
+            belief_trace = {}
+        return {"belief": asdict(self.belief), "belief_update": belief_trace}
+
+    def _render_belief_for(self, target: str) -> str | None:
+        if self._belief_tracker is None or self.belief is None or target not in self.belief_targets:
+            return None
+        return self._belief_tracker.render_belief(self.belief)
 
     def _build_history_content(self) -> list[dict]:
         if self.history_n == 0:
@@ -193,7 +274,11 @@ class Qwen3VLCUWMAgent(Agent):
         ]
 
     def _build_generation_messages(
-        self, instruction: str, processed_image: str, computer_use_tool: dict
+        self,
+        instruction: str,
+        processed_image: str,
+        computer_use_tool: dict,
+        belief: str | None,
     ) -> list[dict]:
         system_prompt = render(
             f"{PROMPT_SET}/action_option_generation.j2",
@@ -201,6 +286,7 @@ class Qwen3VLCUWMAgent(Agent):
             instruction=instruction,
             actions=computer_use_tool,
             num_options=self.num_options,
+            belief=belief,
         )
         content = [*self._build_history_content(), *self._build_current_content(processed_image)]
         return [
@@ -212,37 +298,76 @@ class Qwen3VLCUWMAgent(Agent):
         self,
         instruction: str,
         processed_image: str,
-        candidates: list[dict],
-        predicted_images: list[str],
+        simulations: list[tuple[dict, str | None, str | None]],
+        belief: str | None,
     ) -> list[dict]:
         system_prompt = render(
             f"{PROMPT_SET}/action_selection.j2",
             has_history=self.history_n > 0,
             instruction=instruction,
-            num_options=len(candidates),
+            num_options=len(simulations),
+            belief=belief,
+            selection_input=self.selection_input,
         )
+        has_text = self.selection_input in ("text", "image_text")
+        has_image = self.selection_input in ("image", "image_text")
         content = [*self._build_history_content(), *self._build_current_content(processed_image)]
-        for index, (candidate, predicted_image) in enumerate(
-            zip(candidates, predicted_images), start=1
-        ):
+        for index, (candidate, transition, predicted_image) in enumerate(simulations, start=1):
             option_text = render(
-                f"{PROMPT_SET}/action_option.j2", index=index, action=candidate["tool_call"]
+                f"{PROMPT_SET}/action_option.j2",
+                index=index,
+                action=candidate["tool_call"],
+                transition=transition if has_text else None,
+                has_image=has_image,
             )
             content.append({"type": "text", "text": option_text})
-            content.append(build_image_content(predicted_image))
+            if has_image and predicted_image is not None:
+                content.append(build_image_content(predicted_image))
         return [
             {"role": "system", "content": [{"type": "text", "text": system_prompt}]},
             {"role": "user", "content": content},
         ]
+
+    def _simulate_candidates(
+        self,
+        world_model: CUWM,
+        screenshot: bytes,
+        candidates: list[dict],
+        belief: str | None,
+    ) -> list[tuple[dict, str | None, str | None]]:
+        simulations = []
+        for index, candidate in enumerate(candidates, start=1):
+            logger.info(
+                "Simulating candidate %d/%d: %s", index, len(candidates), candidate["action"]
+            )
+            action = json.dumps(candidate["tool_call"])
+            try:
+                if self.selection_input == "text":
+                    transition = world_model.generate_text_desc(
+                        screenshot, action, gui_description=candidate["action"], belief=belief
+                    )
+                    predicted_image = None
+                else:
+                    prediction = world_model.predict(
+                        screenshot, action, gui_description=candidate["action"], belief=belief
+                    )
+                    transition = prediction.text_description
+                    predicted_image = process_image(prediction.predicted_screenshot)
+            except TruncatedResponseError as error:
+                logger.warning("Dropping candidate %d/%d: %s", index, len(candidates), error)
+                continue
+            simulations.append((candidate, transition, predicted_image))
+        return simulations
 
     def parse_candidates(
         self, response: str, computer_use_tool: dict, coordinate_space: tuple[int, int]
     ) -> list[dict]:
         """Extract valid candidate actions from the JSON array returned by the policy.
 
-        Elements that do not match build_option_schema are logged and skipped. An element whose
-        tool call equals an earlier candidate's tool call is skipped, so each distinct action is
-        simulated once. At most `num_options` candidates are kept.
+        Elements that do not match build_option_schema are logged and skipped. A literal `\\n`
+        in typed text, which the policy writes when it escapes a newline twice, becomes a newline.
+        An element whose tool call equals an earlier candidate's tool call is skipped, so each
+        distinct action is simulated once. At most `num_options` candidates are kept.
 
         Args:
             response: Raw completion text of the action option generation request.
@@ -267,10 +392,10 @@ class Qwen3VLCUWMAgent(Agent):
             except jsonschema.ValidationError as error:
                 logger.warning("Skipping invalid candidate action %s: %s", option, error.message)
                 continue
-            tool_call = {
-                "name": option["tool_call"]["name"],
-                "arguments": option["tool_call"]["arguments"],
-            }
+            arguments = option["tool_call"]["arguments"]
+            if "text" in arguments:
+                arguments = arguments | {"text": arguments["text"].replace("\\n", "\n")}
+            tool_call = {"name": option["tool_call"]["name"], "arguments": arguments}
             # O(n^2), but n is small, so simplicity is preferred
             if any(candidate["tool_call"] == tool_call for candidate in candidates):
                 logger.info("Skipping duplicate candidate tool call %s", tool_call)
@@ -318,24 +443,43 @@ class Qwen3VLCUWMAgent(Agent):
 
         Generate up to `num_options` candidate tool calls from the current screenshot, task
         instruction, and recent history. For each candidate, CUWM predicts a textual transition
-        and renders the predicted next screenshot. The policy then selects one candidate from
-        the predicted screenshots, which is converted into PyAutoGUI commands. A step whose
-        candidates or selection cannot be parsed returns no commands and leaves history intact.
+        and, unless `selection_input` is `text`, renders the predicted next screenshot. A
+        candidate whose transition stops at the token limit is dropped. The policy then selects
+        one candidate from the predictions named by `selection_input`, which is converted into
+        PyAutoGUI commands. With `actions`, the selector sees only the candidate actions, and
+        with `none` the first candidate is executed. A single remaining candidate is executed
+        without simulation or selection. A step whose candidates or selection cannot be parsed,
+        or whose every simulation is dropped, returns no commands and leaves history intact.
+
+        With belief tracking, the step first initializes the belief from the first screenshot,
+        or updates it with the previously executed action and the current screenshot. Every
+        candidate is simulated with the same belief, so hypothetical actions never change it.
+        The selected action and its predicted transition, if any, are kept for the next update.
 
         Args:
             instruction: Task instruction to execute.
             observation: Environment observation containing screenshot bytes.
 
         Returns:
-            JSON trace of candidates, predicted transitions, and selection, and ordered commands.
+            JSON trace of candidates, predicted transitions, selection, and belief, and ordered
+            commands. When no candidate is valid, the trace is the raw generation response, or
+            a JSON object holding it and the belief when a belief is tracked.
         """
         processed_image, original_size, processed_size = prepare_screenshot(
             observation["screenshot"]
         )
-        computer_use_tool = build_computer_use_tool(self.coordinate_type, *processed_size)
+        screenshot = base64.b64decode(processed_image)
+        belief_trace = self._track_belief(instruction, screenshot)
+        policy_belief = self._render_belief_for("policy")
+        world_model_belief = self._render_belief_for("world_model")
+        computer_use_tool = build_computer_use_tool(
+            self.coordinate_type, *processed_size, allow_scroll_path=True
+        )
         generation_response = request_chat_completion(
             self._client,
-            self._build_generation_messages(instruction, processed_image, computer_use_tool),
+            self._build_generation_messages(
+                instruction, processed_image, computer_use_tool, policy_belief
+            ),
             model=self.model,
             max_tokens=self.max_tokens,
             temperature=self.temperature,
@@ -346,52 +490,54 @@ class Qwen3VLCUWMAgent(Agent):
         )
         candidates = self.parse_candidates(generation_response, computer_use_tool, coordinate_space)
         if not candidates:
+            if belief_trace:
+                return json.dumps({"generation": generation_response} | belief_trace, indent=2), []
             return generation_response, []
 
-        screenshot = base64.b64decode(processed_image)
-        predictions = []
-        for index, candidate in enumerate(candidates, start=1):
-            logger.info(
-                "Simulating candidate %d/%d: %s", index, len(candidates), candidate["action"]
-            )
-            predictions.append(
-                self._world_model.predict(
-                    screenshot,
-                    json.dumps(candidate["tool_call"]),
-                    gui_description=candidate["action"],
-                )
-            )
-
-        selection_response = request_chat_completion(
-            self._client,
-            self._build_selection_messages(
-                instruction,
-                processed_image,
-                candidates,
-                [process_image(prediction.predicted_screenshot) for prediction in predictions],
-            ),
-            model=self.model,
-            max_tokens=self.max_tokens,
-            temperature=self.temperature,
-            top_p=self.top_p,
+        simulations = (
+            self._simulate_candidates(self._world_model, screenshot, candidates, world_model_belief)
+            if self._world_model is not None and len(candidates) > 1
+            else [(candidate, None, None) for candidate in candidates]
         )
-        selected_index = self.parse_selection(selection_response, len(candidates))
+        selection_response = None
+        selected_index = 0 if simulations else None
+        if len(simulations) > 1 and self.selection_input != "none":
+            selection_response = request_chat_completion(
+                self._client,
+                self._build_selection_messages(
+                    instruction, processed_image, simulations, policy_belief
+                ),
+                model=self.model,
+                max_tokens=self.max_tokens,
+                temperature=self.temperature,
+                top_p=self.top_p,
+            )
+            selected_index = self.parse_selection(selection_response, len(simulations))
         trace = json.dumps(
             {
                 "candidates": [
-                    candidate | {"transition": prediction.text_description}
-                    for candidate, prediction in zip(candidates, predictions)
+                    candidate | {"transition": transition}
+                    for candidate, transition, _ in simulations
                 ],
                 "selection": selection_response,
-            },
+            }
+            | belief_trace,
             indent=2,
         )
         if selected_index is None:
             return trace, []
 
-        selected = candidates[selected_index]
+        selected, selected_transition, _ = simulations[selected_index]
         self.screenshots.append(processed_image)
         self.actions.append(selected["tool_call"])
+        if self._belief_tracker is not None:
+            self.pending_transition = ExecutedTransition(
+                step=len(self.actions),
+                screenshot=screenshot,
+                tool_call=selected["tool_call"],
+                action=selected["action"],
+                predicted_transition=selected_transition,
+            )
         return trace, convert_tool_call_to_pyautogui(
             {"action": selected["tool_call"]["name"]} | selected["tool_call"]["arguments"],
             self.coordinate_type,

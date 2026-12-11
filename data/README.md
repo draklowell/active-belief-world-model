@@ -155,7 +155,8 @@ records name only the template path, so labels of different template versions be
 output files. Among the pilot labels of 2026-11-28 and 2026-11-29, the files named `prompt4` were
 written with this version, the files named `prompt2` with labelling rules after the quoted prompt
 but without the separate wording rules, the files named `prompt3` with wording rules and an example,
-and the others with rules before the quoted prompt.
+and the others with rules before the quoted prompt. The world model prompt is included without a
+belief.
 
 | Slot               | Value                                                                    |
 | ------------------ | ------------------------------------------------------------------------ |
@@ -177,30 +178,35 @@ with an A100 80GB as backup:
 
 ```bash
 uv run python scripts/host_inference_server.py \
-  --config config/server-cuwm-teacher.json --backend colab --accelerator gpu/G4
+  --config config/inference-server-cuwm-teacher.toml --backend colab
 ```
 
-Use `--accelerator gpu/A100 --high-mem` for the backup: without `--high-mem` Colab assigns the
-standard machine shape with an A100 40GB, too small for the FP8 teacher. The launcher needs the `colab` CLI logged in and
-`TAILSCALE_AUTH_KEY` and `HF_TOKEN` in `.env`. The server joins Tailscale as `teacher-server`,
-so clients use `http://teacher-server:8000/v1`.
+Use `--gpu gpu/A100 --high-mem` for the backup: without `--high-mem` Colab assigns the
+standard machine shape with an A100 40GB, too small for the FP8 teacher. The launcher needs the
+`colab` CLI logged in and `TAILSCALE_AUTH_KEY` and `HF_TOKEN` in `.env`. The server joins
+Tailscale as `teacher-server`, so clients use `http://teacher-server:8000/v1`.
 
-| Key in `config/server-cuwm-teacher.json` | Value                                      | Reason                                                   |
-| ---------------------------------------- | ------------------------------------------ | -------------------------------------------------------- |
-| `model`                                  | `Qwen/Qwen3-VL-30B-A3B-Instruct-FP8`       | Teacher checkpoint, 32.3 GB of FP8 weights               |
-| `revision`                               | `d9748a51ae66354c4dad665aab2c71f26cf2c8cd` | Every label comes from the same weights                  |
-| `served_model_name`                      | `cuwm-teacher`                             | Clients keep one name when the pilot swaps the teacher   |
-| `max_model_len`                          | 16384                                      | Two 1920x1080 screenshots, the prompt and the answer fit |
-| `enforce_eager`                          | `false`                                    | CUDA graphs for throughput on a single large GPU         |
-| `limit_mm_per_prompt`                    | `{"image": 2}`                             | Current and next screenshot in one request               |
+| Setting in `config/inference-server-cuwm-teacher.toml` | Value                                      | Reason                                                   |
+| ------------------------------------------------------ | ------------------------------------------ | -------------------------------------------------------- |
+| `vlm.model`                                            | `Qwen/Qwen3-VL-30B-A3B-Instruct-FP8`       | Teacher checkpoint, 32.3 GB of FP8 weights               |
+| `--revision` in `vlm.extra_args`                       | `d9748a51ae66354c4dad665aab2c71f26cf2c8cd` | Every label comes from the same weights                  |
+| `vlm.served_model_name`                                | `cuwm-teacher`                             | Clients keep one name when the pilot swaps the teacher   |
+| `vlm.max_model_len`                                    | 16384                                      | Two 1920x1080 screenshots, the prompt and the answer fit |
+| `vlm.enforce_eager`                                    | `false`                                    | CUDA graphs for throughput on a single large GPU         |
+| `--limit-mm-per-prompt` in `vlm.extra_args`            | `{"image":2}`                              | Current and next screenshot in one request               |
+| `colab.hostname`                                       | `teacher-server`                           | Tailscale host name of the teacher                       |
+| `models` of every backend                              | `["vlm"]`                                  | The teacher serves no image model                        |
 
-`revision` and `limit_mm_per_prompt` are optional server options that map to the vLLM flags
-`--revision` and `--limit-mm-per-prompt`; other server configurations omit them.
+The launcher has no dedicated settings for the vLLM flags `--revision` and
+`--limit-mm-per-prompt`, so they are passed in `extra_args`, where the labelling script also
+reads the revision. The launcher requires the `[diffusion]` table and every backend table, which
+copy `config/inference-server.toml` with the teacher's host name and models.
 
-`config/server-cuwm-teacher-qwen35.json` serves the candidate teacher
+`config/inference-server-cuwm-teacher-qwen35.toml` serves the candidate teacher
 `Qwen/Qwen3.5-35B-A3B-FP8` at revision `9d1823d2dee688a6b25e77009dc727688c44936e` (37.5 GB) with
 the same host, served name and limits, so only the server configuration changes between the two
-teachers.
+teachers. `config/inference-server-cuwm-smoke-l4.toml` serves `Qwen/Qwen3-VL-4B-Instruct` in
+eager mode on a Colab L4 to test the pipeline cheaply.
 
 ### Labelling
 
@@ -217,13 +223,13 @@ step index order, for example `--split validation --limit 30` for a pilot.
 `--include-next-observation` adds the hint. `--gpu` names the GPU of the server, which the
 client cannot detect, and is stored with every label.
 
-| Key in `config/cuwm-labels.toml` | Supplied value                       | Meaning                                                    |
-| -------------------------------- | ------------------------------------ | ---------------------------------------------------------- |
-| `transitions`                    | `"data/interim/cuwm/sample.parquet"` | Transitions to label                                       |
-| `images_dir`                     | `"data/raw/agentnet/images"`         | Directory of the downloaded screenshots                    |
-| `server_config`                  | `"config/server-cuwm-teacher.json"`  | Server configuration the checkpoint and revision come from |
-| `workers`                        | `8`                                  | Requests in flight, batched by vLLM                        |
-| `[text_model]`                   | `cuwm-teacher` at `teacher-server`   | `OpenAITextModel` options, `max_tokens` 512                |
+| Key in `config/cuwm-labels.toml` | Supplied value                                | Meaning                                                    |
+| -------------------------------- | --------------------------------------------- | ---------------------------------------------------------- |
+| `transitions`                    | `"data/interim/cuwm/sample.parquet"`          | Transitions to label                                       |
+| `images_dir`                     | `"data/raw/agentnet/images"`                  | Directory of the downloaded screenshots                    |
+| `server_config`                  | `"config/inference-server-cuwm-teacher.toml"` | Server configuration the checkpoint and revision come from |
+| `workers`                        | `8`                                           | Requests in flight, batched by vLLM                        |
+| `[text_model]`                   | `cuwm-teacher` at `teacher-server`            | `OpenAITextModel` options, `max_tokens` 512                |
 
 `config/cuwm-labels-qwen35.toml` labels with the Qwen3.5 teacher. It names the Qwen3.5 server
 configuration and sets `chat_template_kwargs = { enable_thinking = false }`, because Qwen3.5
@@ -293,7 +299,7 @@ uv run python scripts/export_cuwm_dataset.py --config config/cuwm-export.toml
 | `export_info.json`             | Settings, dropped ids, rows per split, rewritten labels and teachers                     |
 
 Image paths are relative to the export. The prompts equal those CUWM sends to its models at
-inference. A text record becomes one chat with an empty system message, a user message with the
+inference without a belief. A text record becomes one chat with an empty system message, a user message with the
 image before the prompt, and the response, as `OpenAITextModel` sends it. The image records are
 smaller than the 1920x1088 screenshots the image model receives at inference with the supplied
 `config/cuwm.toml`, which sets no `max_size`.
@@ -311,7 +317,11 @@ changing `image_max_pixels`.
 | -------------------- | ---------------------------------------------------------------- |
 | `data/raw/agentnet/` | Downloaded JSONL files, `REVISION.txt`, image index and manifest |
 | `data/interim/cuwm/` | CUWM transitions, their sample, overlap report and build summary |
-| `data/processed/`    | Model-ready CUWM training records and their screenshots          |
+| `data/processed/`    | Model-ready CUWM training records, screenshots and manifest      |
+
+`scripts/prepare_transitions.py` writes the shared CUWM transition manifest, its trajectory
+splits, and a validation report to `data/processed/cuwm_transitions/`; the expected label
+format is described in the [training README](../src/training/README.md#dataset-contract).
 
 Exploration of the data is in `notebooks/01_agentnet_eda.ipynb` and
 `notebooks/02_agentnet_images_eda.ipynb`.

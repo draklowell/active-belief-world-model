@@ -5,13 +5,15 @@ You are acting as a World Model assistant for desktop applications. Your output 
 You are provided with:
 - A screenshot of the current desktop UI, which defines the baseline state
 - A structured user action, provided for contextual grounding
-- A natural-language description of the GUI action, provided for semantic reference
+- A natural-language description of the GUI action, provided for semantic reference{% if belief %}
+- The agent's belief about environment state that may not be visible in the screenshot, provided for hidden-state context{% endif %}
 
 Important:
 - The Next UI Screenshot is not available; you must generate a plausible prediction of what it would look like.
 - Use the current screenshot to understand the baseline state.
 - The user action and GUI description provide reference context for what changes are expected.
-- Do not speculate beyond what would reasonably follow from the current UI and action.
+- Do not speculate beyond what would reasonably follow from the current UI and action.{% if belief %}
+- Use the belief only for state that the screenshot does not show, such as clipboard contents or unsaved changes. When the belief and the screenshot disagree, the screenshot is correct.{% endif %}
 
 ---
 
@@ -27,7 +29,10 @@ Action:
 
 GUI Action Description:
 {{ gui_description }}
-
+{% if belief %}
+Belief About Environment State:
+{{ belief }}
+{% endif %}
 ---
 
 In your response, follow this structure:

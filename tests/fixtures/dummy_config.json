@@ -1,5 +1,0 @@
-{
-  "hostname": "test-host",
-  "model": "Qwen/Qwen3-VL-4B-Instruct",
-  "served_model_name": "qwen"
-}

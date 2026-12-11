@@ -1,5 +1,6 @@
 import base64
 import binascii
+import datetime as dt
 import json
 import sys
 import time
@@ -15,12 +16,14 @@ import pytest
 from jinja2 import UndefinedError
 from PIL import Image, UnidentifiedImageError
 
+from endpoint_retry import ENDPOINT_RETRY_WINDOW_SECONDS
 from prompts import render
 from scripts import run_cuwm
 from world_models import CUWM, CUWMPrediction
-from world_models.backends.openai_text import OpenAITextModel
+from world_models.backends.openai_text import OpenAITextModel, TruncatedResponseError
 from world_models.backends.stable_diffusion_image import StableDiffusionImageModel
-from world_models.config import build_cuwm
+from world_models.backends.vllm_omni_image import VLLMOmniImageModel
+from world_models.config import build_cuwm, load_cuwm_config
 
 CANDIDATE_ACTION = (
     '{"function": "click", "args": ' '{"control_label": 15, "coordinate": null, "button": "left"}}'
@@ -102,9 +105,21 @@ def screenshot() -> bytes:
 
 @pytest.fixture
 def retry_pauses(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """Record retry delays without sleeping during simulated API failures."""
+    """Record retry delays without sleeping, advancing the clock that bounds retries."""
     pauses: list[float] = []
+    start = dt.datetime(2026, 1, 1)
+
+    class RetryClock(dt.datetime):
+        """Clock that advances only by the recorded retry delays."""
+
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> "RetryClock":
+            """Return the start time plus all recorded delays."""
+            moment = start + dt.timedelta(seconds=sum(pauses))
+            return cls.fromtimestamp(moment.timestamp(), tz)
+
     monkeypatch.setattr(time, "sleep", pauses.append)
+    monkeypatch.setattr("backoff._sync.datetime.datetime", RetryClock)
     return pauses
 
 
@@ -209,7 +224,7 @@ def test_text_model_attaches_several_screenshots_in_order_before_the_prompt(
     model = OpenAITextModel(
         model="teacher", base_url="https://text.test/v1", api_key_env="CUWM_TEST_API_KEY"
     )
-    description = model.generate_from_screenshots(
+    description = model.generate_from_images(
         [current_screenshot, next_screenshot], "Describe the transition", system_prompt=""
     )
     assert description == "Labelled transition"
@@ -364,15 +379,10 @@ def test_image_model_rejects_an_api_response_without_inline_image_data(
         model.generate(screenshot, "Edit the screenshot")
 
 
-@pytest.mark.parametrize("status_code, expected_requests", [(503, 15), (400, 5)])
-def test_image_model_stops_retrying_after_the_bounded_attempt_budget(
-    monkeypatch: pytest.MonkeyPatch,
-    screenshot: bytes,
-    retry_pauses: list[float],
-    status_code: int,
-    expected_requests: int,
+def test_image_model_stops_retrying_after_the_retry_window(
+    monkeypatch: pytest.MonkeyPatch, screenshot: bytes, retry_pauses: list[float]
 ) -> None:
-    """Propagate persistent API errors after exhausting SDK and application retries."""
+    """Propagate a persistent 503 once retries have waited out the endpoint retry window."""
     request_count = 0
 
     def send_response(
@@ -380,19 +390,41 @@ def test_image_model_stops_retrying_after_the_bounded_attempt_budget(
     ) -> httpx2.Response:
         nonlocal request_count
         request_count += 1
-        return httpx2.Response(
-            status_code, request=request, json={"error": {"message": "Request failed"}}
-        )
+        return httpx2.Response(503, request=request, json={"error": {"message": "Unavailable"}})
 
     monkeypatch.setenv("CUWM_TEST_API_KEY", "test-key")
     monkeypatch.setattr(httpx2.Client, "send", send_response)
     model = StableDiffusionImageModel(
         model="image-model", base_url="https://image.test/v1", api_key_env="CUWM_TEST_API_KEY"
     )
-    with pytest.raises(openai.APIStatusError):
+    with pytest.raises(openai.InternalServerError):
         model.generate(screenshot, "Edit the screenshot")
-    assert request_count == expected_requests
-    assert len(retry_pauses) == expected_requests - 1
+    assert sum(retry_pauses) == pytest.approx(ENDPOINT_RETRY_WINDOW_SECONDS, abs=60)
+    assert request_count == len(retry_pauses) + 1
+
+
+def test_image_model_does_not_retry_rejected_requests(
+    monkeypatch: pytest.MonkeyPatch, screenshot: bytes, retry_pauses: list[float]
+) -> None:
+    """Propagate a 400 response after one request, because resending it cannot succeed."""
+    request_count = 0
+
+    def send_response(
+        client: httpx2.Client, request: httpx2.Request, **options: object
+    ) -> httpx2.Response:
+        nonlocal request_count
+        request_count += 1
+        return httpx2.Response(400, request=request, json={"error": {"message": "Rejected"}})
+
+    monkeypatch.setenv("CUWM_TEST_API_KEY", "test-key")
+    monkeypatch.setattr(httpx2.Client, "send", send_response)
+    model = StableDiffusionImageModel(
+        model="image-model", base_url="https://image.test/v1", api_key_env="CUWM_TEST_API_KEY"
+    )
+    with pytest.raises(openai.BadRequestError):
+        model.generate(screenshot, "Edit the screenshot")
+    assert request_count == 1
+    assert retry_pauses == []
 
 
 @pytest.mark.parametrize(
@@ -791,3 +823,227 @@ def test_build_cuwm_selects_the_configured_prompt_set(
         },
     }
     assert build_cuwm(backends | settings)._prompt_set == prompt_set
+
+
+@pytest.mark.parametrize(
+    "num_inference_steps, guidance_scale, seed, expected_fields",
+    [
+        (4, 1.0, 2026, {"num_inference_steps": b"4", "guidance_scale": b"1.0", "seed": b"2026"}),
+        (0, None, None, {"num_inference_steps": b"0"}),
+        (None, 0.0, None, {"guidance_scale": b"0.0"}),
+        (None, None, 0, {"seed": b"0"}),
+        (None, None, None, {}),
+    ],
+)
+def test_vllm_omni_sends_native_sampling_fields_and_removes_padding(
+    monkeypatch: pytest.MonkeyPatch,
+    screenshot: bytes,
+    num_inference_steps: int | None,
+    guidance_scale: float | None,
+    seed: int | None,
+    expected_fields: dict[str, bytes],
+) -> None:
+    """Send the caller's prompt unchanged with only the configured vLLM-Omni form fields."""
+    encoded_prediction = base64.b64encode(encode_png((32, 32), "green")).decode("ascii")
+    request_count = 0
+
+    def send_response(
+        client: httpx2.Client, request: httpx2.Request, **options: object
+    ) -> httpx2.Response:
+        nonlocal request_count
+        request_count += 1
+        assert request.url == "https://image.test/v1/images/edits"
+        message = BytesParser(policy=policy.default).parsebytes(
+            f"Content-Type: {request.headers['content-type']}\r\n\r\n".encode() + request.read()
+        )
+        fields = {
+            part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
+            for part in message.iter_parts()
+        }
+        assert fields["model"] == b"microsoft/Mage-Flow-Edit-Turbo"
+        assert fields["prompt"] == b"Edit this screenshot"
+        assert fields["size"] == b"32x32"
+        assert fields["response_format"] == b"b64_json"
+        assert fields["output_format"] == b"png"
+        sampling_fields = {name: fields[name] for name in set(fields) & set(expected_fields)}
+        assert sampling_fields == expected_fields
+        assert set(fields) == {
+            "model",
+            "image",
+            "prompt",
+            "size",
+            "n",
+            "response_format",
+            "output_format",
+            *expected_fields,
+        }
+        return httpx2.Response(
+            200, request=request, json={"created": 0, "data": [{"b64_json": encoded_prediction}]}
+        )
+
+    monkeypatch.setenv("CUWM_TEST_API_KEY", "test-key")
+    monkeypatch.setattr(httpx2.Client, "send", send_response)
+    model = VLLMOmniImageModel(
+        model="microsoft/Mage-Flow-Edit-Turbo",
+        base_url="https://image.test/v1",
+        api_key_env="CUWM_TEST_API_KEY",
+        padding_multiple=16,
+        num_inference_steps=num_inference_steps,
+        guidance_scale=guidance_scale,
+        seed=seed,
+    )
+    result = model.generate(screenshot, "Edit this screenshot")
+    with Image.open(BytesIO(result)) as prediction:
+        assert prediction.size == (31, 17)
+        assert prediction.format == "PNG"
+        assert prediction.getpixel((30, 16)) == (0, 128, 0)
+    assert request_count == 1
+
+
+def test_build_cuwm_loads_the_vllm_omni_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build the vLLM-Omni image client with native sampling options from the shipped config."""
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://text.test/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("IMAGE_BASE_URL", "https://image.test/v1")
+    monkeypatch.setenv("IMAGE_API_KEY", "test-key")
+    settings = load_cuwm_config(Path(__file__).parent.parent / "config" / "cuwm-vllm-omni.toml")
+    image_model = build_cuwm(settings)._image_model
+    assert isinstance(image_model, VLLMOmniImageModel)
+    assert image_model.build_edit_request("Edit") == (
+        "Edit",
+        {"num_inference_steps": 4, "guidance_scale": 1.0, "seed": 2026},
+    )
+
+
+def test_build_cuwm_rejects_an_unknown_image_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail clearly when the visual backend identifier is not registered."""
+    monkeypatch.setenv("CUWM_TEST_API_KEY", "test-key")
+    settings = {
+        "text_model": {
+            "backend": "openai_compatible_text",
+            "model": "text-model",
+            "base_url": "https://text.test/v1",
+            "api_key_env": "CUWM_TEST_API_KEY",
+        },
+        "image_model": {"backend": "mage_flow", "model": "image-model"},
+    }
+    with pytest.raises(ValueError, match="Unsupported CUWM visual backend: 'mage_flow'"):
+        build_cuwm(settings)
+
+
+@pytest.mark.parametrize("repetition_penalty", [None, 1.05])
+def test_text_model_sends_the_repetition_penalty_and_rejects_truncation(
+    monkeypatch: pytest.MonkeyPatch, screenshot: bytes, repetition_penalty: float | None
+) -> None:
+    """Pass the optional vLLM penalty and raise a dedicated error for a length stop."""
+    bodies: list[dict] = []
+
+    def send_response(
+        client: httpx2.Client, request: httpx2.Request, **options: object
+    ) -> httpx2.Response:
+        bodies.append(json.loads(request.read()))
+        return httpx2.Response(
+            200,
+            request=request,
+            json={
+                "id": "text-response",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "text-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "length",
+                        "message": {"role": "assistant", "content": "The menu opens. " * 64},
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setenv("CUWM_TEST_API_KEY", "test-key")
+    monkeypatch.setattr(httpx2.Client, "send", send_response)
+    model = OpenAITextModel(
+        model="text-model",
+        max_tokens=64,
+        base_url="https://text.test/v1",
+        api_key_env="CUWM_TEST_API_KEY",
+        repetition_penalty=repetition_penalty,
+    )
+    with pytest.raises(TruncatedResponseError, match="max_tokens=64"):
+        model.generate(screenshot, "Predict", system_prompt="")
+    [body] = bodies
+    assert body.get("repetition_penalty") == repetition_penalty
+    assert body["max_tokens"] == 64
+
+
+def test_desktop_prompt_set_conditions_only_the_textual_stage_on_a_belief() -> None:
+    """Add the belief to the transition prompt and leave the image-editing prompt unchanged."""
+    text_model = Mock()
+    text_model.generate.return_value = "The table is pasted."
+    image_model = Mock()
+    image_model.generate.return_value = b"predicted screenshot"
+    cuwm = CUWM(text_model=text_model, image_model=image_model, prompt_set="cuwm-qwen3vl")
+    belief = '[{"entity": "clipboard", "attribute": "contents", "value": "Cells A1:C10"}]'
+    cuwm.predict(b"screenshot", CANDIDATE_ACTION, gui_description="Paste.", belief=belief)
+    transition_prompt = text_model.generate.call_args.args[1]
+    assert f"Belief About Environment State:\n{belief}\n" in transition_prompt
+    assert image_model.generate.call_args.args[1] == render(
+        "cuwm/image_preservation.j2", text_description="The table is pasted."
+    )
+
+
+def test_paper_prompt_set_rejects_a_belief() -> None:
+    """Fail instead of silently dropping a belief that the paper prompts cannot express."""
+    text_model = Mock()
+    cuwm = CUWM(text_model=text_model, image_model=Mock())
+    with pytest.raises(ValueError, match="belief"):
+        cuwm.predict(
+            b"screenshot",
+            CANDIDATE_ACTION,
+            gui_description=GUI_DESCRIPTION,
+            app_name="Microsoft Excel",
+            belief="[]",
+        )
+    text_model.generate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "lora_scale, expected_lora",
+    [
+        (None, {"name": "org/adapter", "path": "org/adapter"}),
+        (0.5, {"name": "org/adapter", "path": "org/adapter", "scale": 0.5}),
+    ],
+)
+def test_vllm_omni_requests_the_configured_lora_adapter(
+    monkeypatch: pytest.MonkeyPatch, lora_scale: float | None, expected_lora: dict
+) -> None:
+    """Name the adapter in every edit, because vLLM-Omni deactivates adapters otherwise."""
+    monkeypatch.setenv("CUWM_TEST_API_KEY", "test-key")
+    model = VLLMOmniImageModel(
+        model="flux2-klein",
+        base_url="https://image.test/v1",
+        api_key_env="CUWM_TEST_API_KEY",
+        seed=2026,
+        lora_path="org/adapter",
+        lora_scale=lora_scale,
+    )
+    prompt, fields = model.build_edit_request("Edit")
+    assert prompt == "Edit"
+    assert fields["seed"] == 2026
+    assert json.loads(str(fields["lora"])) == expected_lora
+
+
+def test_build_cuwm_loads_the_lora_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Request the text adapter by its served name and the image adapter per edit."""
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://text.test/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("IMAGE_BASE_URL", "https://image.test/v1")
+    monkeypatch.setenv("IMAGE_API_KEY", "test-key")
+    path = Path(__file__).parent.parent / "config" / "cuwm-vllm-omni-lora.toml"
+    cuwm = build_cuwm(load_cuwm_config(path))
+    assert isinstance(cuwm._text_model, OpenAITextModel)
+    assert cuwm._text_model.model == "qwen3-vl-cuwm"
+    assert isinstance(cuwm._image_model, VLLMOmniImageModel)
+    assert cuwm._image_model.model == "flux2-klein"
+    _, fields = cuwm._image_model.build_edit_request("Edit")
+    assert json.loads(str(fields["lora"]))["path"] == "PLACEHOLDER/flux2-klein-4b-cuwm-lora"

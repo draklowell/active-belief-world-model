@@ -1,28 +1,40 @@
-You are an AI assistant tasked with selecting the best next action in a desktop application based on GUI screenshots and several candidate action outcomes.
+{% set world_model_inputs = {
+    "image": {"fields": "`predicted_state_image`", "prediction": "predicted image", "signals": "visual"},
+    "text": {"fields": "`predicted_state_description`", "prediction": "predicted description", "signals": "textual"},
+    "image_text": {"fields": "`predicted_state_description` and `predicted_state_image`", "prediction": "prediction", "signals": "visual and textual"},
+} %}{% set world_model_input = world_model_inputs.get(selection_input) -%}
+You are an AI assistant tasked with selecting the best next action in a desktop application based on GUI screenshots and several candidate {{ 'action outcomes' if world_model_input else 'actions' }}.
 
 The task instruction is:
 {{ instruction }}
 
-{% if has_history %}The previous steps are provided as images. Each previous screenshot is followed by the action that was executed on it. This input is empty at the first step of a task.
+{% if belief %}{% include "belief/policy_belief.j2" %}
+
+{% endif %}{% if has_history %}The previous steps are provided as images. Each previous screenshot is followed by the action that was executed on it. This input is empty at the first step of a task.
 
 The current screenshot is provided as an image after the previous steps.
 {% else %}The current screenshot is provided as an image.
 {% endif %}
 You are given a list of action options, each with:
 - action: the structured tool call to be executed, as a JSON object with the action `name` and its `arguments`
-- predicted_state_image: a visual prediction (mockup) showing the expected GUI state after executing the action
-
-The `predicted_state_image` fields are simulations. Use them as references, but **ignore diffusion artifacts** (e.g., garbled text, noisy details). If a prediction is unreliable or inconsistent with the task, you may ignore it.
+{% if selection_input in ("text", "image_text") %}- predicted_state_description: a textual prediction of the GUI changes expected after executing the action
+{% endif %}{% if selection_input in ("image", "image_text") %}- predicted_state_image: a visual prediction (mockup) showing the expected GUI state after executing the action
+{% endif %}
+{% if world_model_input %}The {{ world_model_input.fields }} fields are simulations. Use them as references{% if selection_input != "text" %}, but **ignore diffusion artifacts** (e.g., garbled text, noisy details){% endif %}. If a prediction is unreliable or inconsistent with the task, you may ignore it.
 
 ### Analysis Instructions:
-1. **Analyze Every Option:** specific `predicted_state_image` simulations are provided for every action. You must look at all of them first.
+1. **Analyze Every Option:** specific {{ world_model_input.fields }} simulations are provided for every action. You must look at all of them first.
 2. **When to use the World Model:**
-   - **Uncertainty:** Use the predicted image when you are uncertain based purely on the action name or your internal knowledge.
-   - **Discovery:** Use the predicted image if it clearly shows a better way of advancing the goal that you didn't initially think of.
-   - **Efficiency:** Use the predicted image if it shows a way to skip intermediary steps and advance to the goal faster.
+   - **Uncertainty:** Use the {{ world_model_input.prediction }} when you are uncertain based purely on the action name or your internal knowledge.
+   - **Discovery:** Use the {{ world_model_input.prediction }} if it clearly shows a better way of advancing the goal that you didn't initially think of.
+   - **Efficiency:** Use the {{ world_model_input.prediction }} if it shows a way to skip intermediary steps and advance to the goal faster.
 {% if has_history %}   - **Progress:** Use the previous steps to avoid actions that repeat an earlier action without changing the UI.
-{% endif %}3. **Decide:** Combine your internal knowledge with these visual signals to pick the single best action.
-
+{% endif %}3. **Decide:** Combine your internal knowledge with these {{ world_model_input.signals }} signals to pick the single best action.
+{% else %}### Analysis Instructions:
+1. **Analyze Every Option:** consider how every action would change the current screenshot before deciding.
+{% if has_history %}2. **Progress:** Use the previous steps to avoid actions that repeat an earlier action without changing the UI.
+{% endif %}{{ 3 if has_history else 2 }}. **Decide:** Use your internal knowledge to pick the single best action.
+{% endif %}
 
 Please return your final answer as a JSON object with the following format:
 ```json

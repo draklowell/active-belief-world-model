@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import sys
-import tempfile
 import tomllib
 from concurrent.futures import ProcessPoolExecutor
 from importlib import import_module
@@ -14,39 +13,14 @@ from multiprocessing import get_context
 from pathlib import Path
 from typing import TypedDict, cast
 
-import mlflow
 import polars as pl
 from decouple import config
 from desktop_env.desktop_env import DesktopEnv
-from mlflow.entities import SpanType
-from mlflow.tracing.attachments import Attachment
 
 from agents.base import Agent
+from experiment_log import ExperimentLog, SpanType, TaskLog, span
 
 logger = logging.getLogger(__name__)
-
-
-def init_mlflow(mlflow_tracking_uri: str) -> bool:
-    """Initialize MLflow tracking server and autologging.
-
-    Args:
-        mlflow_tracking_uri: MLflow tracking server URI, or "disabled" to disable MLflow entirely.
-
-    Returns:
-        True if MLflow is enabled, False otherwise.
-    """
-    if mlflow_tracking_uri == "memory":
-        mlflow_tracking_uri = "sqlite:///:memory:"
-
-    if mlflow_tracking_uri == "disabled":
-        mlflow.tracing.disable()
-
-        return False
-    else:
-        mlflow.set_tracking_uri(mlflow_tracking_uri)
-        mlflow.openai.autolog()
-
-        return True
 
 
 class SettingsDict(TypedDict):
@@ -59,15 +33,19 @@ class SettingsDict(TypedDict):
     enable_proxy: bool
     password: str
     num_envs: int
-    mlflow_tracking_uri: str
-    mlflow_enabled: bool
 
 
 class TaskResultDict(TypedDict):
-    domain: str
-    task_id: str
     score: float
     steps: int
+
+
+TASK_RECORD_SCHEMA = {
+    "task_id": pl.String,
+    "status": pl.String,
+    "score": pl.Float64,
+    "steps": pl.Int64,
+}
 
 
 def parse_args() -> argparse.Namespace:
@@ -101,19 +79,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--experiment-name",
         default=None,
-        help="Optional suffix for the MLflow experiment name.",
+        help="Optional suffix for the experiment name.",
     )
     parser.add_argument(
         "--experiment-tags",
         nargs="+",
         metavar="KEY=VALUE",
         default=[],
-        help="Optional tags for the MLflow experiment.",
+        help="Optional tags recorded in experiment.json.",
     )
     parser.add_argument(
-        "--mlflow",
+        "--output-dir",
+        type=Path,
+        default=config("BENCHMARK_OUTPUT_DIR", default=".artifacts/experiments", cast=Path),
+        help="Directory that receives one folder per experiment.",
+    )
+    parser.add_argument(
+        "--resume",
+        type=Path,
         default=None,
-        help="MLflow tracking URI, or 'disabled' to disable MLflow entirely.",
+        help=(
+            "Experiment folder to continue with the same arguments. Tasks that finished "
+            "without an error are kept; failed and unstarted tasks run again."
+        ),
     )
 
     args = parser.parse_args()
@@ -142,25 +130,24 @@ def load_agent_class(agent_path: str) -> type[Agent]:
     return agent_class
 
 
-def run_task(agent: Agent, env: DesktopEnv, task: dict, settings: SettingsDict) -> TaskResultDict:
-    """Run one task and save its trajectory, screenshots, recording, and score.
+def run_task(
+    agent: Agent, env: DesktopEnv, task: dict, settings: SettingsDict, task_log: TaskLog
+) -> TaskResultDict:
+    """Run one task and record its trajectory, screenshots, recording, and score.
 
     Args:
         agent: Agent reused across tasks in this worker.
         env: Desktop environment owned by this worker.
         task: OSWorld task configuration, including its instruction and evaluator.
         settings: Benchmark settings.
+        task_log: Log of the task that receives the recording.
 
     Returns:
-        The environment's evaluation score.
+        The environment's evaluation score and the number of steps taken.
     """
-    with mlflow.start_span("reset", span_type=SpanType.TOOL) as span:
+    with span("reset", SpanType.TOOL) as reset_span:
         observation = env.reset(task_config=task)
-        observation_attachment = Attachment(
-            content_type="image/png", content_bytes=observation["screenshot"]
-        )
-
-        span.set_outputs({"observation": observation_attachment})
+        reset_span.outputs = {"observation": observation["screenshot"]}
 
     agent.reset()
 
@@ -168,40 +155,37 @@ def run_task(agent: Agent, env: DesktopEnv, task: dict, settings: SettingsDict) 
 
     try:
         for step in range(1, settings["max_steps"] + 1):
-            with mlflow.start_span(f"step_{step}", span_type=SpanType.CHAIN):
+            with span(f"step_{step}", SpanType.CHAIN):
 
-                with mlflow.start_span("predict", span_type=SpanType.AGENT) as span:
+                with span(
+                    "predict",
+                    SpanType.AGENT,
+                    inputs={
+                        "instruction": task["instruction"],
+                        "observation": observation["screenshot"],
+                    },
+                ) as predict_span:
                     response, actions = agent.predict(task["instruction"], observation)
-                    span.set_inputs(
-                        {"instruction": task["instruction"], "observation": observation_attachment}
-                    )
-                    span.set_outputs({"response": response, "actions": actions})
+                    predict_span.outputs = {"response": response, "actions": actions}
 
                 is_done = False
                 for action_index, action in enumerate(actions, start=1):
                     logger.info("Task %s, step %d: %s", task["id"], step, action)
 
-                    with mlflow.start_span(
-                        f"action_{action_index}", span_type=SpanType.TOOL
-                    ) as span:
+                    with span(
+                        f"action_{action_index}",
+                        SpanType.TOOL,
+                        inputs={"action": action, "pause": settings["sleep_after_execution"]},
+                    ) as action_span:
                         observation, reward, is_done, info = env.step(
                             action, settings["sleep_after_execution"]
                         )
-                        observation_attachment = Attachment(
-                            content_type="image/png", content_bytes=observation["screenshot"]
-                        )
-
-                        span.set_inputs(
-                            {"action": action, "pause": settings["sleep_after_execution"]}
-                        )
-                        span.set_outputs(
-                            {
-                                "reward": reward,
-                                "done": is_done,
-                                "info": info,
-                                "observation": observation_attachment,
-                            }
-                        )
+                        action_span.outputs = {
+                            "reward": reward,
+                            "done": is_done,
+                            "info": info,
+                            "observation": observation["screenshot"],
+                        }
 
                     if is_done:
                         break
@@ -209,22 +193,12 @@ def run_task(agent: Agent, env: DesktopEnv, task: dict, settings: SettingsDict) 
                 if is_done:
                     break
 
-        return {
-            "domain": task["snapshot"],
-            "task_id": task["id"],
-            "score": env.evaluate(),
-            "steps": step,
-        }
+        return {"score": env.evaluate(), "steps": step}
 
     finally:
-        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=True) as temp_file:
-            env.controller.end_recording(temp_file.name)
-            temp_file.flush()
-
-            video_attachment = Attachment(content_type="video/mp4", content_bytes=temp_file.read())
-
-        with mlflow.start_span("record_video", span_type=SpanType.TOOL) as span:
-            span.set_outputs({"video": video_attachment})
+        with span("record_video", SpanType.TOOL) as video_span:
+            env.controller.end_recording(str(task_log.directory / "recording.mp4"))
+            video_span.outputs = {"video": "recording.mp4"}
 
 
 def run_tasks(
@@ -232,19 +206,19 @@ def run_tasks(
     agent_class: type[Agent],
     agent_config: dict,
     tasks: list[tuple[str, str, dict]],
-    experiment_id: str,
-) -> list[TaskResultDict]:
+    experiment_root: Path,
+) -> None:
     """Reuse one agent and environment to evaluate a worker's assigned tasks.
+
+    Each task's score and steps, or its error, are written to its `task.json`; a failed task
+    does not stop the remaining tasks.
 
     Args:
         settings: Benchmark settings.
         agent_class: Agent subclass to instantiate with the configuration dictionary.
         agent_config: Agent settings loaded from TOML without modification.
         tasks: Domain, task ID, and task configuration triples assigned to this worker.
-        experiment_id: The ID of the MLflow experiment.
-
-    Returns:
-        One score per task, including zero for tasks that failed with an exception.
+        experiment_root: Experiment directory that receives the task records.
     """
     logging.basicConfig(
         level=logging.INFO,
@@ -254,11 +228,8 @@ def run_tasks(
         force=True,
     )
 
-    logging.info("Using MLFlow tracking server at %s", settings["mlflow_tracking_uri"])
-
-    init_mlflow(settings["mlflow_tracking_uri"])
-    if settings["mlflow_enabled"]:
-        mlflow.set_experiment(experiment_id=experiment_id)
+    logger.info("Writing task records to %s", experiment_root)
+    experiment = ExperimentLog(experiment_root)
 
     agent = agent_class(agent_config)
     snapshot_name = "init_state"
@@ -281,44 +252,88 @@ def run_tasks(
     )
 
     try:
-        task_results = []
         for domain, task_id, task in tasks:
             logger.info("Running %s/%s", domain, task_id)
 
             try:
                 with (
-                    mlflow.tracing.context(
-                        tags={"domain": domain, "task_id": task_id},
-                        enabled=settings["mlflow_enabled"],
-                    ),
-                    mlflow.start_span("task", span_type=SpanType.CHAIN) as task_span,
+                    experiment.start_task(domain, task_id) as task_log,
+                    span(
+                        "task",
+                        SpanType.CHAIN,
+                        inputs={"task": task, "settings": settings, "agent_config": agent_config},
+                    ) as task_span,
                 ):
-                    task_span.set_inputs(
-                        {"task": task, "settings": settings, "agent_config": agent_config}
-                    )
+                    task_result = run_task(agent, env, task, settings, task_log)
+                    task_log.result = dict(task_result)
+                    task_span.outputs = task_result
 
-                    task_result = run_task(agent, env, task, settings)
-
-                    logger.info(
-                        "Results for %s/%s: score=%.4f steps=%d",
-                        domain,
-                        task_id,
-                        task_result["score"],
-                        task_result["steps"],
-                    )
-                    task_results.append(task_result)
-
-                    task_span.set_outputs(task_result)
+                logger.info(
+                    "Results for %s/%s: score=%.4f steps=%d",
+                    domain,
+                    task_id,
+                    task_result["score"],
+                    task_result["steps"],
+                )
             except Exception:
                 logger.exception("Task %s/%s failed", domain, task_id)
-
-        return task_results
     finally:
         env.close()
 
 
+def write_experiment_summary(
+    experiment: ExperimentLog, manifest_tasks: list[tuple[str, str]]
+) -> None:
+    """Summarize every manifest task from its `task.json`, scoring failed and missing tasks as 0.
+
+    Args:
+        experiment: Experiment whose task records are summarized.
+        manifest_tasks: Domain and task ID pairs of the task manifest, in manifest order.
+    """
+    task_records = pl.DataFrame(experiment.read_task_records(), schema=TASK_RECORD_SCHEMA)
+    task_results = (
+        pl.DataFrame(manifest_tasks, schema=["domain", "task_id"], orient="row")
+        .join(task_records, on="task_id", how="left")
+        .with_columns(pl.col("status").fill_null("MISSING"), pl.col("score").fill_null(0.0))
+    )
+    metrics = task_results.select(
+        average_score=pl.col("score").mean().fill_null(0.0),
+        average_steps=pl.col("steps").mean().fill_null(0.0),
+        minimum_steps=pl.col("steps").min().fill_null(0),
+        num_tasks=pl.len(),
+        num_completed=(pl.col("status") == "OK").sum(),
+        num_failed=(pl.col("status") == "ERROR").sum(),
+        num_missing=(pl.col("status") == "MISSING").sum(),
+    ).row(0, named=True)
+
+    logger.info(
+        "Average score: %.4f over %d tasks (%d completed, %d failed, %d missing)",
+        metrics["average_score"],
+        metrics["num_tasks"],
+        metrics["num_completed"],
+        metrics["num_failed"],
+        metrics["num_missing"],
+    )
+    logger.info(
+        "Steps of completed tasks: average %.2f, minimum %d",
+        metrics["average_steps"],
+        metrics["minimum_steps"],
+    )
+    if metrics["num_failed"] or metrics["num_missing"]:
+        logger.warning(
+            "Failed and missing tasks score 0. Rerun them with --resume %s", experiment.root
+        )
+
+    experiment.write_summary(metrics, task_results.to_dicts())
+
+
 def main() -> None:
-    """Load task definitions and evaluate them across isolated worker processes."""
+    """Load task definitions and evaluate them across isolated worker processes.
+
+    A new run creates a timestamped experiment folder. With `--resume`, the run continues an
+    existing folder, which requires the same agent, settings, tags, and tasks, and evaluates
+    only tasks without a successful record. The summary always covers the whole manifest.
+    """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -328,11 +343,6 @@ def main() -> None:
     )
 
     args = parse_args()
-
-    if args.mlflow is None:
-        args.mlflow = config("MLFLOW_TRACKING_URI", default="disabled")
-
-    mlflow_enabled = init_mlflow(args.mlflow)
 
     agent_class = load_agent_class(args.agent_path)
     with args.agent_config.open("rb") as agent_config_file:
@@ -357,19 +367,6 @@ def main() -> None:
         logger.info("No tasks selected. Average score: 0.0000")
         return
 
-    experiment_name = f"benchmark_{args.agent_path}"
-    if args.experiment_name:
-        experiment_name = f"{experiment_name}_{args.experiment_name}"
-    experiment_name = f"{experiment_name}_{dt.datetime.now(dt.UTC).strftime('%Y%m%d_%H%M%S')}"
-
-    num_envs = min(args.num_envs, len(tasks))
-    logger.info(
-        "Running %d tasks in %d environments. Results: %s",
-        len(tasks),
-        num_envs,
-        experiment_name,
-    )
-
     settings = cast(
         SettingsDict,
         {
@@ -381,55 +378,77 @@ def main() -> None:
             "password": args.password,
             "max_steps": args.max_steps,
             "sleep_after_execution": args.sleep_after_execution,
-            "mlflow_tracking_uri": args.mlflow,
-            "mlflow_enabled": mlflow_enabled,
         },
     )
 
-    if settings["mlflow_enabled"]:
-        tags = {"agent": args.agent_path}
-        for tag in args.experiment_tags:
-            key, value = tag.split("=", 1)
-            tags[key] = value
+    tags = {"agent": args.agent_path}
+    for tag in args.experiment_tags:
+        key, value = tag.split("=", 1)
+        tags[key] = value
 
-        experiment_id = mlflow.create_experiment(tags=tags, name=experiment_name)
+    run_definition = {
+        "tags": tags,
+        "settings": settings,
+        "agent_config": agent_config,
+        "tasks": manifest,
+    }
+
+    if args.resume:
+        experiment = ExperimentLog(args.resume)
+        metadata = json.loads((experiment.root / "experiment.json").read_text(encoding="utf-8"))
+        changed_fields = [key for key, value in run_definition.items() if metadata[key] != value]
+        if changed_fields:
+            raise ValueError(
+                f"Cannot resume {experiment.root}: {', '.join(changed_fields)} differ from "
+                "experiment.json. Pass the arguments of the original run."
+            )
+        finished_task_ids = {
+            record["task_id"]
+            for record in experiment.read_task_records()
+            if record["status"] == "OK"
+        }
     else:
-        experiment_id = ""
+        experiment_name = f"benchmark_{args.agent_path}"
+        if args.experiment_name:
+            experiment_name = f"{experiment_name}_{args.experiment_name}"
+        created_at = dt.datetime.now(dt.UTC)
+        experiment_name = f"{experiment_name}_{created_at.strftime('%Y%m%d_%H%M%S')}"
+        experiment = ExperimentLog(args.output_dir / experiment_name)
+        experiment.write_metadata(
+            {"name": experiment_name, "created_at": created_at.isoformat()} | run_definition
+        )
+        finished_task_ids = set()
 
-    with ProcessPoolExecutor(max_workers=num_envs, mp_context=get_context("spawn")) as executor:
-        futures = [
-            executor.submit(
-                run_tasks,
-                settings,
-                agent_class,
-                agent_config,
-                tasks[index::num_envs],
-                experiment_id,
-            )
-            for index in range(num_envs)
-        ]
-        task_results = [task_result for future in futures for task_result in future.result()]
+    pending_tasks = [task for task in tasks if task[1] not in finished_task_ids]
+    num_envs = min(args.num_envs, len(pending_tasks))
+    logger.info(
+        "Running %d of %d tasks in %d environments. Results: %s",
+        len(pending_tasks),
+        len(tasks),
+        num_envs,
+        experiment.root,
+    )
 
-    dataframe = pl.DataFrame(task_results)
-    success_rate = dataframe.select(pl.col("score").mean()).item()
-    average_steps = dataframe.select(pl.col("steps").mean()).item()
-    minimum_steps = dataframe.select(pl.col("steps").min()).item()
+    if pending_tasks:
+        with ProcessPoolExecutor(max_workers=num_envs, mp_context=get_context("spawn")) as executor:
+            futures = [
+                executor.submit(
+                    run_tasks,
+                    settings,
+                    agent_class,
+                    agent_config,
+                    pending_tasks[index::num_envs],
+                    experiment.root,
+                )
+                for index in range(num_envs)
+            ]
+            for future in futures:
+                try:
+                    future.result()
+                except Exception:
+                    logger.exception("A benchmark worker stopped before finishing its tasks")
 
-    logger.info("Success rate: %.4f (%d tasks)", success_rate, len(task_results))
-    logger.info("Average steps: %.2f", average_steps)
-    logger.info("Minimum steps: %d", minimum_steps)
-
-    if settings["mlflow_enabled"]:
-        with mlflow.start_run(experiment_id=experiment_id, run_name="summary"):
-            mlflow.log_metrics(
-                {
-                    "average_score": success_rate,
-                    "average_steps": average_steps,
-                    "minimum_steps": minimum_steps,
-                    "num_tasks": len(task_results),
-                }
-            )
-            mlflow.log_table(dataframe.to_dict(as_series=False), artifact_file="task_results.json")
+    write_experiment_summary(experiment, [(domain, task_id) for domain, task_id, _ in tasks])
 
 
 if __name__ == "__main__":

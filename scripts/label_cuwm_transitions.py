@@ -26,6 +26,7 @@ import httpx
 import polars as pl
 from openai import BadRequestError
 
+from inference_server.settings import load_server_settings
 from prompts import render
 from world_models.backends.openai_text import OpenAITextModel
 
@@ -70,6 +71,7 @@ def render_annotation_prompt(transition: dict, should_include_next_observation: 
         next_image=NEXT_IMAGE_MARKER,
         action=transition["tool_call"],
         gui_description=transition["gui_description"],
+        belief=None,
         next_observation=(
             transition["next_observation"] if should_include_next_observation else None
         ),
@@ -122,6 +124,19 @@ def select_pending(
         for task_id, index in zip(selected["task_id"], selected["index"])
     ]
     return selected.filter(~pl.Series(is_labelled, dtype=pl.Boolean))
+
+
+def read_server_revision(vlm_settings: dict) -> str | None:
+    """Read the model revision that the teacher server passes to vLLM as `--revision`.
+
+    Args:
+        vlm_settings: The `[vlm]` table of the inference server configuration.
+
+    Returns:
+        Hugging Face commit of the served checkpoint, or None when the server loads the latest.
+    """
+    arguments = vlm_settings.get("extra_args", [])
+    return arguments[arguments.index("--revision") + 1] if "--revision" in arguments else None
 
 
 def read_served_checkpoint(model: OpenAITextModel) -> str:
@@ -211,7 +226,7 @@ def label_transition(
     prompt = render_annotation_prompt(transition, should_include_next_observation)
     started = time.monotonic()
     try:
-        label = model.generate_from_screenshots(screenshots, prompt, system_prompt="")
+        label = model.generate_from_images(screenshots, prompt, system_prompt="")
     except (ValueError, BadRequestError) as error:
         logger.warning("No label for %s/%d: %s", transition["task_id"], transition["index"], error)
         label = None
@@ -240,7 +255,7 @@ def main() -> None:
     args = parser.parse_args()
     with args.config.open("rb") as config_file:
         settings = tomllib.load(config_file)
-    server_config = json.loads(Path(settings["server_config"]).read_text())
+    server_settings = load_server_settings(settings["server_config"])["vlm"]
     images_dir = Path(settings["images_dir"])
 
     transitions = pl.read_parquet(settings["transitions"])
@@ -264,14 +279,14 @@ def main() -> None:
 
     model = OpenAITextModel(**settings["text_model"])
     checkpoint = read_served_checkpoint(model)
-    if checkpoint != server_config["model"]:
+    if checkpoint != server_settings["model"]:
         raise ValueError(
             f"The teacher server runs {checkpoint}, but {settings['server_config']} "
-            f"names {server_config['model']}."
+            f"names {server_settings['model']}."
         )
     teacher = {
         "checkpoint": checkpoint,
-        "revision": server_config.get("revision"),
+        "revision": read_server_revision(server_settings),
         "served_model": model.model,
         "gpu": args.gpu,
         "max_tokens": model.max_tokens,

@@ -1,0 +1,38 @@
+{% include "belief/tracker_role.j2" %}
+
+The agent has executed one action. The first attached image is the screenshot on which the action was executed, and the second is the screenshot taken after it.
+
+Task instruction:
+{{ instruction }}
+
+Belief before the action:
+{{ belief }}
+
+Executed action:
+```json
+{{ action | tojson }}
+```
+
+Action description:
+{{ action_description }}
+
+{% if verification %}A verifier compared the world model's prediction of this action's outcome with the two screenshots:
+```json
+{{ verification | tojson }}
+```
+
+Use the verification as evidence:
+- Record confirmed changes with "verification" evidence.
+- Do not record contradicted changes, and correct the claims they contradict.
+- Record unobservable changes, such as clipboard contents, as "likely" with "executed_action" evidence, unless the screenshots contradict them.
+- Record unexpected changes with "observation" evidence.
+
+{% endif %}Update the belief so that it describes the environment after the action:
+- An action without a visible change did not necessarily fail; its effect may be hidden, as with copying to the clipboard.
+- Correct claims that the second screenshot contradicts, even claims that were certain.
+- Keep claims that are still valid, including claims about state that is no longer visible, unless evidence changes them.
+- When the action may have made a claim stale without showing its new value, invalidate the claim.
+
+{% if structured %}{% include "belief/claim_rules.j2" %}
+
+{% include "belief/operations_format.j2" %}{% else %}Write the complete updated belief as one short paragraph of plain text that replaces the previous belief. State how certain each statement is, using the words certain, likely, uncertain, or unknown. Do not output JSON, lists, or text other than the paragraph.{% endif %}

@@ -11,7 +11,7 @@ Research project on active belief world models for computer-use agents, evaluate
 
 ```
 .
-├── src/                  # agentnet.py and agents/ (agent implementations)
+├── src/                  # agentnet.py, agents/, world_models/, belief/, and inference_server/ (GPU launcher)
 ├── scripts/              # benchmark, inference server, and AgentNet download scripts
 ├── app/                  # streamlit_app.py, placeholder for the results viewer
 ├── notebooks/            # research notebooks (see notebooks/README.md)
@@ -21,7 +21,8 @@ Research project on active belief world models for computer-use agents, evaluate
 ├── results/              # experiment results
 ├── evaluation_examples/  # OSWorld task definitions
 ├── docs/                 # proposal, poster, slides, and supporting docs
-└── .github/workflows/    # lint.yml
+├── docker/               # inference server container (see docker/inference-server/README.md)
+└── .github/workflows/    # lint.yml and docker-inference-server.yml
 ```
 
 ## Quick start
@@ -76,7 +77,7 @@ uv run streamlit run app/streamlit_app.py  # opens the demo at localhost:8501
 > [!important]
 > Python 3.14 is required by `.python-version` and `pyproject.toml`. After installing the system prerequisites, `make setup` installs Python, syncs dependencies, and installs the Git hooks. Do not substitute an older Python version if a dependency fails to install.
 >
-> The `Makefile` wraps project setup and the local MLflow server. Every other command in this README (the app, linting, tests) is run directly; see "Development" below.
+> The `Makefile` wraps project setup. Every other command in this README (the app, linting, tests) is run directly; see "Development" below.
 
 ### Dependency management
 
@@ -138,6 +139,95 @@ uv run jupyter lab notebooks/
 
 > [!note] Why this matters: CI enforces it instead of "we agreed to"
 > "The team agreed to run black before committing" survives about one deadline-week skip before someone's code silently stops matching. A red `lint` check in CI is unambiguous, and — importantly — **a red CI check blocks merging**: reviewing a PR you can't tell has passed its own tests is a bad use of a reviewer's time, so don't merge over red CI, fix it first.
+
+## Running the comparison benchmark
+
+The plain Qwen3-VL agent and the training-free CUWM agent run against the same inference
+server. Set `INFERENCE_SERVER_API_KEY` in `.env`, then launch the VLM and the image editing
+model on any GPU backend (see [the inference server README](src/inference_server/README.md)):
+
+```bash
+uv run python scripts/host_inference_server.py --backend modal   # or kaggle, colab, vastai
+```
+
+Copy the logged `OPENAI_BASE_URL` and `IMAGE_BASE_URL` into `.env`, with
+`OPENAI_API_KEY` and `IMAGE_API_KEY` set to the server key, and run both agents on the same
+tasks in a second shell:
+
+```bash
+uv run python scripts/benchmark.py \
+  --agent-path agents.qwen3vl.Qwen3VLAgent \
+  --agent-config config/agent-qwen3vl.toml \
+  --tasks evaluation_examples/small.json \
+  --experiment-name qwen3vl --experiment-tags agent=qwen3vl
+uv run python scripts/benchmark.py \
+  --agent-path agents.qwen3vl_cuwm.Qwen3VLCUWMAgent \
+  --agent-config config/agent-qwen3vl-cuwm.toml \
+  --tasks evaluation_examples/small.json \
+  --experiment-name qwen3vl-cuwm --experiment-tags agent=qwen3vl-cuwm
+```
+
+The CUWM agent with an [active belief state](src/belief/README.md) runs the same way with
+`config/agent-qwen3vl-belief.toml` (raw models) or `config/agent-qwen3vl-belief-lora.toml`
+(LoRA adapters, served with `--config config/inference-server-lora.toml`):
+
+```bash
+uv run python scripts/benchmark.py \
+  --agent-path agents.qwen3vl_cuwm.Qwen3VLCUWMAgent \
+  --agent-config config/agent-qwen3vl-belief.toml \
+  --tasks evaluation_examples/small.json \
+  --experiment-name qwen3vl-cuwm-belief --experiment-tags agent=qwen3vl-cuwm-belief
+```
+
+`small.json` holds 36 tasks across all ten domains. It and `test_nogdrive.json` (361 tasks,
+for a full run) leave out the Google Drive and Google account tasks of `test_all.json`, which
+need credentials that the repository does not provide.
+
+Each CUWM step requests `num_options` image edits, so the CUWM run takes several times
+longer. On Modal, raise `max_containers` in `config/inference-server.toml` together with
+`--num-envs` to run tasks in parallel.
+
+A task that raises an error, for example when an endpoint stays unavailable, is recorded as
+failed and the worker continues with its next task. Model requests retry connection errors,
+rate limits, and `5xx` responses such as Modal's `503` during a cold start for up to 20
+minutes; rejected requests (`4xx`) fail at once. To rerun the failed and unstarted tasks of an
+interrupted or partly failed run, repeat its command with `--resume`:
+
+```bash
+uv run python scripts/benchmark.py <same arguments> \
+  --resume .artifacts/experiments/<experiment folder>
+```
+
+Resuming keeps tasks that finished without an error and requires the original agent, agent
+configuration, settings, tags, and task manifest, so one experiment never mixes runs.
+
+## Benchmark results
+
+`scripts/benchmark.py` writes each run to its own experiment folder under `--output-dir`,
+which defaults to `BENCHMARK_OUTPUT_DIR` or `.artifacts/experiments`:
+
+```
+{output_dir}/{experiment}/
+├── experiment.json        # name, creation time, tags, settings, agent configuration, tasks
+├── summary.json           # aggregate metrics and per-task results
+├── images/{sha256}.png    # every distinct image, stored once
+└── tasks/{task_id}/
+    ├── task.json          # domain, status, timestamps, score and steps, or error traceback
+    ├── spans.jsonl        # one finished span per line
+    └── recording.mp4      # screen recording of the task
+```
+
+`summary.json` covers every task of the manifest. `average_score` is the mean over all of
+them, with failed (`ERROR`) and never-run (`MISSING`) tasks scored 0, so a partial run is
+never reported as a higher success rate. `average_steps` and `minimum_steps` cover completed
+tasks, and `num_completed`, `num_failed`, and `num_missing` count the task statuses.
+
+Each line of `spans.jsonl` holds `span_id`, `parent_id`, `name`, `span_type`, `status`,
+`start_time`, `end_time`, an optional `error`, `inputs`, and `outputs`. The spans of one task
+form a tree: `task`, `reset`, `step_N`, `predict`, `action_N`, and `record_video`, with a
+`chat_completion` or `image_edit` span for every model request made inside `predict`. Images
+in inputs and outputs are replaced by `{"image": "images/{sha256}.png"}`, relative to the
+experiment folder, so a screenshot resent in later requests is written only once.
 
 ## Reproducibility
 

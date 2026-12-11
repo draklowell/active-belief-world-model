@@ -1,0 +1,67 @@
+[model]
+model_id = "black-forest-labs/FLUX.2-klein-base-4B"
+revision = "a3b4f4849157f664bdbc776fd7453c2783562f4d"
+inference_model_id = "black-forest-labs/FLUX.2-klein-4B"
+inference_revision = "e7b7dc27f91deacad38e78976d1f2b499d76a294"
+prompt_set = "cuwm-qwen3vl"
+max_size = 1360
+padding_multiple = 16
+max_sequence_length = 512
+
+[data]
+dataset_dir = "data/processed/cuwm_export_edit"
+image_root = "data/raw/cuwm"
+
+[data.train_quality]
+excluded_quality = ["incorrect"]
+
+[data.eval_quality]
+excluded_quality = ["incorrect"]
+
+[lora]
+rank = 16
+alpha = 16
+dropout = 0.0
+target_modules = '(transformer_blocks\.\d+\.attn\.(to_q|to_k|to_v|to_out\.0)|single_transformer_blocks\.\d+\.attn\.(to_qkv_mlp_proj|to_out))'
+
+[optimization]
+learning_rate = 1.0e-4
+weight_decay = 0.01
+epochs = 1
+micro_batch_size = 1
+gradient_accumulation_steps = 8
+warmup_ratio = 0.02
+scheduler = "constant_with_warmup"
+max_grad_norm = 1.0
+
+[flow_matching]
+timestep_sampling = "uniform"
+
+[cache]
+enabled = true
+directory = ".artifacts/training/flux2-klein-latent-cache"
+
+[runtime]
+precision = "bf16"
+gradient_checkpointing = true
+dataloader_workers = 4
+pin_memory = true
+seed = 2026
+
+[evaluation]
+eval_steps = 250
+max_eval_samples = 32
+validation_sigmas = [0.25, 0.5, 0.75, 0.9]
+generation_samples = 4
+sampling_steps = 4
+guidance_scale = 1.0
+generation_seed = 2026
+change_threshold = 0.03
+
+[output]
+output_dir = ".artifacts/training/visual"
+run_name = "flux2-klein-cuwm-lora-r16"
+logging_steps = 10
+save_steps = 100
+save_total_limit = 3
+checkpoint_interval_seconds = 600.0
