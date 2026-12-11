@@ -1,0 +1,33 @@
+textual_config = "config/training/textual.toml"
+trajectories = "data/raw/agentnet/agentnet_ubuntu_5k.jsonl"
+output_dir = ".artifacts/transition-quality"
+seed = 2026
+history_steps = 4
+concurrency = 48
+bootstrap_resamples = 10000
+late_step_threshold = 3
+
+[policy_model]
+model = "qwen3-vl"
+max_tokens = 1024
+temperature = 0.0
+repetition_penalty = 1.05
+base_url_env = "OPENAI_BASE_URL"
+api_key_env = "OPENAI_API_KEY"
+timeout = 900.0
+
+[belief_model]
+model = "qwen3-vl"
+max_tokens = 2048
+temperature = 0.0
+base_url_env = "OPENAI_BASE_URL"
+api_key_env = "OPENAI_API_KEY"
+timeout = 900.0
+
+[judge_model]
+model = "judge"
+max_tokens = 256
+temperature = 0.0
+base_url_env = "JUDGE_BASE_URL"
+api_key_env = "JUDGE_API_KEY"
+timeout = 900.0

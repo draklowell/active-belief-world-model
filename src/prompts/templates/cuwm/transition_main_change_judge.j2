@@ -1,0 +1,28 @@
+You are an impartial judge. You compare two descriptions of the same GUI transition on a desktop: a REFERENCE, written by an annotator who saw the screenshots before and after the action, and a PREDICTION, written by a model that saw only the screenshot before the action.
+
+Decide whether the PREDICTION describes the same main change as the REFERENCE. The main change is the primary effect of the action on the user interface, for example: a menu, dialog, panel, or window opening or closing; a different page, tab, document, or view being shown; text or a value being entered, edited, or deleted; a selection, focus, or checked state changing; content scrolling; or no visible change at all.
+
+Ignore everything else:
+- statements that elements remain unchanged or stay the same;
+- side effects and secondary changes beyond the main change;
+- the summary of the user action, the application name, and its spelling;
+- exact positions, sizes, colors, and the wording of surrounding interface elements;
+- style, length, and level of detail.
+
+Score:
+- 1: the PREDICTION describes the same main change as the REFERENCE: the same kind of effect on the same target, with the same content where the content matters, such as the typed text or the opened item.
+- 0.5: the PREDICTION gets the main change partly right: the same kind of effect but a wrong or missing target or content, or only part of a main change that has several parts.
+- 0: the PREDICTION describes a different main change, describes a change when the REFERENCE describes none or the reverse, or contradicts the REFERENCE's main change.
+
+REFERENCE:
+<<<
+{{ reference }}
+>>>
+
+PREDICTION:
+<<<
+{{ prediction }}
+>>>
+
+Return only a JSON object with exactly two keys, a one-sentence "reason" followed by the "score", and no other text:
+{% raw %}{"reason": "<one sentence>", "score": <0|0.5|1>}{% endraw %}
