@@ -13,6 +13,10 @@ from experiment_log import SpanType, span
 logger = logging.getLogger(__name__)
 
 
+class TruncatedResponseError(ValueError):
+    """Error raised when a text response stops at the `max_tokens` limit."""
+
+
 class OpenAITextModel:
     """OpenAI-compatible VLM client for caller-provided multimodal prompts.
 
@@ -23,6 +27,8 @@ class OpenAITextModel:
         base_url: Endpoint URL, or OPENAI_BASE_URL from decouple when omitted.
         api_key_env: Environment variable containing the API key.
         timeout: Request timeout in seconds.
+        repetition_penalty: vLLM repetition penalty, which stops greedy decoding from looping,
+            or None to omit it and keep the server default.
     """
 
     def __init__(
@@ -33,10 +39,12 @@ class OpenAITextModel:
         base_url: str | None = None,
         api_key_env: str = "OPENAI_API_KEY",
         timeout: float = 120.0,
+        repetition_penalty: float | None = None,
     ) -> None:
         self.model = model
         self.max_tokens = max_tokens
         self.temperature = temperature
+        self.repetition_penalty = repetition_penalty
         self.client = OpenAI(
             base_url=base_url if base_url is not None else config("OPENAI_BASE_URL"),
             api_key=config(api_key_env),
@@ -61,6 +69,9 @@ class OpenAITextModel:
         self, screenshots: list[bytes], prompt: str, *, system_prompt: str
     ) -> str:
         """Request text using the supplied prompts and full-resolution screenshots in order.
+
+        A response that stops at `max_tokens` raises TruncatedResponseError, so a caller can
+        discard that one prediction instead of failing the task.
 
         Args:
             screenshots: Encoded images attached before the prompt, in the order the prompt
@@ -88,6 +99,11 @@ class OpenAITextModel:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": content},
         ]
+        extra_body = (
+            {}
+            if self.repetition_penalty is None
+            else {"repetition_penalty": self.repetition_penalty}
+        )
         logger.info("Requesting text from %s", self.model)
         with span(
             "chat_completion",
@@ -97,20 +113,24 @@ class OpenAITextModel:
                 "messages": messages,
                 "max_tokens": self.max_tokens,
                 "temperature": self.temperature,
-            },
+            }
+            | extra_body,
         ) as completion_span:
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=messages,
                 max_tokens=self.max_tokens,
                 temperature=self.temperature,
+                extra_body=extra_body or None,
             )
             completion_span.outputs = response
         if not response.choices:
             raise ValueError("The textual inference endpoint returned no choices.")
         choice = response.choices[0]
         if choice.finish_reason == "length":
-            raise ValueError("The text response was truncated; increase max_tokens.")
+            raise TruncatedResponseError(
+                f"The text response stopped at max_tokens={self.max_tokens}."
+            )
         text = choice.message.content
         if text is None or not text.strip():
             raise ValueError("The textual inference endpoint returned no usable text.")
