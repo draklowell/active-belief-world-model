@@ -366,14 +366,27 @@ cuwm scripts/export_adapter.py handoff --textual "$drive/exports/textual" \
 ```
 
 The handoff uses the best validation adapters by default. Pass `--final` to
-select the final adapters. The generated server config registers the textual
-adapter under `cuwm-textual-lora`, leaving the policy alias `qwen3-vl` available.
-The visual adapter has both PEFT and Diffusers weights. The server config
-requests the PEFT adapter using the existing vLLM-Omni LoRA flags. Mount the
-handoff and the exact distilled FLUX snapshot in the server as documented
-inside the package. Configure the serving environment and adapter paths before
-running this check. Direct vLLM-Omni adapter loading and output quality are
-pending live verification.
+select the final adapters. The two adapters are selected differently:
+
+- Textual: the generated server config registers the adapter at vLLM startup
+  with `--enable-lora --max-lora-rank --lora-modules` under `cuwm-textual-lora`,
+  leaving the policy alias `qwen3-vl` available. `cuwm.toml` requests it by
+  that served name.
+- Visual: the generated `cuwm.toml` sets `[image_model].lora_path` to the
+  adapter path inside the server, and the client sends it as the `lora` form
+  field of every image edit. The diffusion server starts without LoRA flags.
+  vLLM-Omni 0.30.0 deactivates adapters for every request without a `lora`
+  field, so a startup `--lora-path` would apply only until the first request.
+  The diffusion worker always creates the PEFT adapter manager, so no
+  `--lora-backend` flag is needed.
+
+The visual adapter has both PEFT and Diffusers weights; the server loads the
+PEFT weights. Mount the handoff and the exact distilled FLUX snapshot in the
+server as documented inside the package. Configure the serving environment and
+adapter paths before running this check. Whether the FLUX.2-klein-4B
+transformer accepts the adapter, and the adapter's effect on distilled
+four-step outputs compared to the base model it was trained on, are pending
+live verification.
 
 ```bash
 hf download black-forest-labs/FLUX.2-klein-4B \
@@ -391,8 +404,7 @@ vllm serve Qwen/Qwen3-VL-8B-Instruct \
   --lora-modules cuwm-textual-lora=/models/handoff/textual/best_adapter
 
 vllm serve /models/handoff/checkpoints/flux2-klein --omni \
-  --served-model-name flux2-klein-cuwm --port 8001 --lora-backend peft \
-  --lora-path /models/handoff/visual/best_adapter
+  --served-model-name flux2-klein-cuwm --port 8001
 ```
 
 Set `OPENAI_BASE_URL` and `IMAGE_BASE_URL` to those endpoints with the
@@ -405,7 +417,10 @@ uv run python scripts/smoke_cuwm_inference.py --config handoff/cuwm.toml \
   --output-dir .artifacts/training/serving-smoke
 ```
 
-This check saves one fixed validation transition and its generated image.
+This check saves one fixed validation transition and its generated image. The
+image request names `/models/handoff/visual/best_adapter`, so a server that
+cannot load the adapter fails the check instead of silently using the base
+model.
 The original server, CUWM and agent configs select the frozen baseline.
 
 If the textual runtime rejects direct LoRA loading, export a separate merged

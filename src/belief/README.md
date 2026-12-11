@@ -133,17 +133,21 @@ FLUX.2-klein-4B on vLLM-Omni:
 | [`agent-qwen3vl-belief.toml`](../../config/agent-qwen3vl-belief.toml)           | `cuwm-vllm-omni.toml`      | `inference-server.toml`      |
 | [`agent-qwen3vl-belief-lora.toml`](../../config/agent-qwen3vl-belief-lora.toml) | `cuwm-vllm-omni-lora.toml` | `inference-server-lora.toml` |
 
-The LoRA setup serves the text adapter next to the base model on one vLLM server, under the
-name `qwen3-vl-cuwm`, and CUWM's textual stage requests it by that name. The image adapter is
-named in every edit request through `lora_path` of `[image_model]`, because vLLM-Omni
-deactivates adapters for requests that do not name one. vLLM downloads a Hugging Face
-repository given as an adapter path.
+The two adapters use one mechanism each. The text adapter is registered at vLLM startup next
+to the base model, under the name `qwen3-vl-cuwm`, and CUWM's textual stage requests it by
+that name. The image adapter is selected per request: `lora_path` of `[image_model]` is sent
+as the `lora` form field of every edit, and the diffusion server starts without LoRA flags,
+because vLLM-Omni deactivates adapters for requests that do not name one. vLLM downloads a
+Hugging Face repository given as an adapter path. The
+[training handoff](../training/README.md#export-and-handoff) generates the same setup for
+trained adapters.
 
 > [!important]
-> No adapter has been trained for these two models yet: the training configurations target
-> Qwen3-VL-2B and Mage-Flow-Edit. Replace the `PLACEHOLDER/...` adapter paths in
-> `config/inference-server-lora.toml` and `config/cuwm-vllm-omni-lora.toml` with real
-> repositories before serving. The text adapter rank must not exceed `max_lora_rank`.
+> No adapter has been trained yet. The training configurations target Qwen3-VL-8B-Instruct
+> and FLUX.2-klein-4B, the visual adapter being trained on FLUX.2-klein-base-4B. Replace the
+> `PLACEHOLDER/...` adapter paths in `config/inference-server-lora.toml` and
+> `config/cuwm-vllm-omni-lora.toml` with real adapters before serving. The text adapter rank
+> must not exceed `max_lora_rank`.
 
 The tracker and the policy use the base model by default. To run the tracker on an adapter,
 set `model` in the belief TOML to `qwen3-vl-cuwm` or to another served adapter, such as
