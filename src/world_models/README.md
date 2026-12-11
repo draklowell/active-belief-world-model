@@ -151,6 +151,14 @@ require OpenAI-hosted models. `OpenAITextModel` uses Chat Completions, while
 `StableDiffusionImageModel` uses the stable-diffusion.cpp OpenAI-compatible Image
 Editing endpoint with its server-specific parameter encoding.
 
+Outside the CUWM contract, `OpenAITextModel.generate_from_images` takes a list of
+screenshots instead of one and attaches them in the given order before the prompt text,
+each re-encoded as PNG. The belief tracker uses it, and so does the teacher that labels
+CUWM training transitions to send the current and next screenshot; `generate` is the
+one-screenshot case.
+The server must accept that many images per request, for example vLLM's
+`--limit-mm-per-prompt`.
+
 The textual client reads `OPENAI_BASE_URL` and `OPENAI_API_KEY`. The image client
 reads `IMAGE_BASE_URL` and `IMAGE_API_KEY`. Set these through environment variables
 or the project's `.env`; both clients use `python-decouple`. Base URLs include the
@@ -169,11 +177,14 @@ Adding a different API contract requires its adapter and one explicit branch
 in `build_cuwm`.
 
 The textual client accepts `max_tokens` (default 512), `temperature` (default
-0.0), `timeout` (default 120 seconds), and `repetition_penalty` (omitted by default). It
-preserves screenshot dimensions when encoding the request. Its vision-capable Chat Completions
-endpoint must accept a system prompt and base64 PNG `image_url` user content, and return
-nonempty text in `choices[0].message.content`. Empty replies fail. A reply that stops at
-`max_tokens` raises `TruncatedResponseError`, a `ValueError` that the
+0.0), `timeout` (default 120 seconds), `repetition_penalty` (omitted by default), and
+`chat_template_kwargs`, a table of chat template options sent as the vLLM request field of
+that name and omitted by default. Qwen3.5 thinks before answering unless
+`chat_template_kwargs = { enable_thinking = false }`. It preserves screenshot dimensions when
+encoding the request. Its vision-capable Chat Completions endpoint must accept a system prompt
+and base64 PNG `image_url` user content, and return nonempty text in
+`choices[0].message.content`. Empty replies fail. A reply that stops at `max_tokens` raises
+`TruncatedResponseError`, a `ValueError` that the
 [CUWM agent](../agents/qwen3vl_cuwm/README.md) catches to drop that candidate.
 `repetition_penalty` is sent as a vLLM extra sampling parameter, so endpoints without vLLM
 sampling extensions may reject it. The shipped CUWM configurations set `max_tokens = 1024`
@@ -283,9 +294,6 @@ deactivates all adapters for a request without `lora`, so the adapter is named p
 instead of at server startup. `config/cuwm-vllm-omni-lora.toml` sets a placeholder
 `lora_path` for FLUX.2-klein-4B and requests the Qwen3-VL text adapter by its served name
 `qwen3-vl-cuwm`; see the [belief README](../belief/README.md#raw-models-and-lora-adapters).
-
-For the belief tracker, `OpenAITextModel.generate_from_images(screenshots, prompt, *, system_prompt)` attaches several screenshots in order before the prompt; `generate` is the
-single-screenshot case.
 
 ### Deployment
 
