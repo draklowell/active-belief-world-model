@@ -156,7 +156,8 @@ output files. Among the pilot labels of 2026-11-28 and 2026-11-29, the files nam
 written with this version, the files named `prompt2` with labelling rules after the quoted prompt
 but without the separate wording rules, the files named `prompt3` with wording rules and an example,
 and the others with rules before the quoted prompt. The world model prompt is included without a
-belief.
+belief. [`cuwm_labelling_prompt.md`](cuwm_labelling_prompt.md) records the exact rendered prompt of
+the 3,312 labels in `data/interim/cuwm/labels.jsonl`, which later template edits do not change.
 
 | Slot               | Value                                                                    |
 | ------------------ | ------------------------------------------------------------------------ |
