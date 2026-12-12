@@ -19,7 +19,14 @@ CHECKPOINTS_DIR = "checkpoints"
 ADAPTER_DIR = "adapter"
 EVALUATION_DIR = "evaluation"
 CHECKPOINT_PREFIX = "checkpoint-"
-RESUME_COMPATIBILITY_KEYS = ("stage", "base_model", "lora", "dataset", "prompt_templates")
+RESUME_COMPATIBILITY_KEYS = (
+    "stage",
+    "base_model",
+    "lora",
+    "dataset",
+    "prompt_templates",
+    "belief",
+)
 RESUME_CONFIG_KEYS = ("model", "lora", "optimization", "flow_matching")
 RESUME_RUNTIME_KEYS = ("seed", "precision", "gradient_checkpointing")
 TRACKED_PACKAGES = (
@@ -188,8 +195,8 @@ def prepare_run_directory(output_dir: Path, run_name: str, should_resume: bool) 
 def check_resume_compatibility(run_dir: Path, run_metadata: dict) -> None:
     """Fail when a recorded run differs from the current one in what resumption keeps fixed.
 
-    The stage, base model, adapter configuration, selected data, and prompt templates must
-    match. A directory without recorded metadata passes.
+    The stage, base model, adapter configuration, selected data, prompt templates, and belief
+    conditioning must match. A directory without recorded metadata passes.
 
     Args:
         run_dir: Run directory.

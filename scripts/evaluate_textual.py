@@ -26,9 +26,18 @@ def main() -> None:
     )
     parser.add_argument("--split", choices=["validation", "test"], default="validation")
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--with-belief",
+        action="store_true",
+        help="Include b_t from the configured belief export in every prompt.",
+    )
     args = parser.parse_args()
     summary = evaluate_textual_model(
-        load_textual_config(args.config), args.adapter, args.split, args.output_dir
+        load_textual_config(args.config),
+        args.adapter,
+        args.split,
+        args.output_dir,
+        args.with_belief,
     )
     logger.info("Summary: %s", json.dumps(summary["metrics"]))
 

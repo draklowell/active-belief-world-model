@@ -1,0 +1,61 @@
+[model]
+model_id = "Qwen/Qwen3-VL-8B-Instruct"
+revision = "0c351dd01ed87e9c1b53cbc748cba10e6187ff3b"
+prompt_set = "cuwm-qwen3vl"
+attention_implementation = "sdpa"
+max_sequence_length = 8192
+quantization = "none"
+
+[data]
+dataset_dir = "data/processed/cuwm_export_text"
+image_root = "data/raw/cuwm"
+
+[data.train_quality]
+excluded_quality = ["incorrect"]
+
+[data.eval_quality]
+excluded_quality = ["incorrect"]
+
+[lora]
+rank = 16
+alpha = 32
+dropout = 0.05
+target_modules = 'model\.language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+[optimization]
+learning_rate = 1.0e-4
+weight_decay = 0.0
+epochs = 2
+micro_batch_size = 1
+gradient_accumulation_steps = 8
+warmup_ratio = 0.03
+scheduler = "cosine"
+max_grad_norm = 1.0
+
+[runtime]
+precision = "bf16"
+gradient_checkpointing = true
+dataloader_workers = 2
+pin_memory = true
+seed = 2026
+max_runtime_seconds = 12000
+
+[evaluation]
+eval_steps = 50
+max_eval_samples = 32
+generation_samples = 8
+max_new_tokens = 512
+generation_batch_size = 1
+
+[output]
+output_dir = "/content/cuwm-runs"
+run_name = "textual-cuwm-belief-r16"
+logging_steps = 10
+save_steps = 50
+save_total_limit = 3
+persistent_dir = "/content/drive/MyDrive/cuwm/runs"
+
+[belief]
+export_path = "/content/drive/MyDrive/cuwm/beliefs/belief_export.jsonl"
+mode = "structured"
+dropout = 0.5

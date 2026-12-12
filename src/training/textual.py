@@ -30,6 +30,13 @@ from transformers import (
 from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLCausalLMOutputWithPast
 
 from experiment_log import write_json
+from training.beliefs import (
+    attach_beliefs,
+    condition_on_beliefs,
+    count_belief_states,
+    fingerprint_file,
+    load_belief_export,
+)
 from training.config import LoraSettings, TextualModelSettings, TextualTrainingConfig
 from training.images import load_rgb_image
 from training.metrics import aggregate_metrics
@@ -63,6 +70,8 @@ QUANTIZATION_SKIPPED_MODULES = ["visual", "lm_head"]
 TRAINING_METADATA_FILE = "training_metadata.json"
 CHECKPOINT_COMPLETE = "checkpoint_complete.json"
 BEST_ADAPTER_DIRECTORY = "best_adapter"
+VALIDATION_WITH_BELIEF = "with_belief"
+VALIDATION_WITHOUT_BELIEF = "without_belief"
 EVALUATION_METRICS = (
     "supervised_loss",
     "reached_token_limit",
@@ -472,7 +481,7 @@ class CompletionTrainer(Trainer):
         args: TrainingArguments,
         data_collator: Callable[[list[dict]], dict[str, torch.Tensor]],
         train_dataset: Dataset,
-        eval_dataset: Dataset,
+        eval_dataset: Dataset | dict[str, Dataset],
         processing_class: ProcessorMixin,
         callbacks: list[TrainerCallback],
     ) -> None:
@@ -529,9 +538,22 @@ class CompletionTrainer(Trainer):
         ignore_keys: list[str] | None = None,
         metric_key_prefix: str = "eval",
     ) -> dict[str, float]:
-        """Measure validation overhead and return the Trainer loss metrics."""
+        """Measure validation overhead and return the Trainer loss metrics.
+
+        With named validation sets, the Trainer evaluates each set by its name and logs its
+        loss under that name, and the mean of these losses is logged as the loss that selects
+        the best adapter.
+        """
+        if isinstance(eval_dataset, str):
+            return super().evaluate(eval_dataset, ignore_keys, metric_key_prefix)
         started = time.monotonic()
         metrics = super().evaluate(eval_dataset, ignore_keys, metric_key_prefix)
+        datasets = self.eval_dataset if eval_dataset is None else eval_dataset
+        if isinstance(datasets, dict):
+            losses = [metrics[f"{metric_key_prefix}_{name}_loss"] for name in datasets]
+            combined = {f"{metric_key_prefix}_loss": sum(losses) / len(losses)}
+            self.log(combined)
+            metrics |= combined
         if self.is_world_process_zero():
             self.monitor.record_event("validation", time.monotonic() - started)
         return metrics
@@ -699,6 +721,9 @@ def train_textual_model(
     Trainer, which handles mixed precision, gradient accumulation, checkpointing, and
     single-GPU checkpointing. Resuming restores the adapter, optimizer, scheduler, step, and
     random state of the latest checkpoint after verifying that data and model are unchanged.
+    With belief conditioning, every selected sample needs a belief record; training samples
+    omit b_t by seeded dropout, and validation loss is measured with and without b_t on every
+    sample and averaged to select the best adapter. Generated validation samples include b_t.
 
     Args:
         config: Textual training configuration.
@@ -745,6 +770,13 @@ def train_textual_model(
         template,
     )
     run_metadata["environment"]["cuda"] = cuda_environment
+    belief_metadata = None
+    if config.belief is not None:
+        train_samples, validation_samples, belief_metadata = condition_on_beliefs(
+            config.belief, train_samples, validation_samples, config.runtime.seed
+        )
+        run_metadata["belief"] = belief_metadata
+        logger.info("Belief conditioning: %s", belief_metadata)
     run_dir = check_run_directory(config.output.output_dir, config.output.run_name, should_resume)
     check_resume_compatibility(run_dir, run_metadata)
     checkpoint = (
@@ -757,18 +789,24 @@ def train_textual_model(
     load_started = time.monotonic()
     processor, tokenizer = load_text_processors(config.model)
     image_kwargs = build_image_kwargs(config.model)
-    datasets = [
-        TransitionTextDataset(
-            samples,
-            config.data.image_root,
-            processor,
-            tokenizer,
-            config.model.prompt_set,
-            image_kwargs,
-            config.model.max_sequence_length,
-        )
-        for samples in (train_samples, validation_samples)
-    ]
+    build_dataset = partial(
+        TransitionTextDataset,
+        image_root=config.data.image_root,
+        processor=processor,
+        tokenizer=tokenizer,
+        prompt_set=config.model.prompt_set,
+        image_kwargs=image_kwargs,
+        max_sequence_length=config.model.max_sequence_length,
+    )
+    train_dataset = build_dataset(train_samples)
+    eval_dataset = (
+        {
+            VALIDATION_WITH_BELIEF: build_dataset(validation_samples),
+            VALIDATION_WITHOUT_BELIEF: build_dataset(validation_samples.drop("belief")),
+        }
+        if belief_metadata is not None
+        else build_dataset(validation_samples)
+    )
     is_quantized = config.model.quantization == "nf4"
     model = load_textual_model(
         config.model,
@@ -792,8 +830,8 @@ def train_textual_model(
         arguments.per_device_train_batch_size
         * arguments.gradient_accumulation_steps
         * arguments.world_size,
-        len(datasets[0]),
-        len(datasets[1]),
+        train_samples.height,
+        validation_samples.height,
     )
     monitor = RunMonitor(run_dir, config)
     monitor.record_event("setup", time.monotonic() - load_started)
@@ -806,8 +844,8 @@ def train_textual_model(
         model=model,
         args=arguments,
         data_collator=partial(collate_transition_batch, pad_token_id=tokenizer.pad_token_id),
-        train_dataset=datasets[0],
-        eval_dataset=datasets[1],
+        train_dataset=train_dataset,
+        eval_dataset=eval_dataset,
         processing_class=processor,
         callbacks=callbacks,
     )
@@ -841,7 +879,8 @@ def train_textual_model(
             "trainable_parameters": trainable_parameters,
             "total_parameters": total_parameters,
             "verified_adapter_update": probe_checks is not None,
-        },
+        }
+        | ({"belief": belief_metadata} if belief_metadata is not None else {}),
     )
     publish_run_artifacts(run_dir, config.output)
     if initial_loss is not None and final_loss >= initial_loss:
@@ -868,18 +907,24 @@ def scan_sequence_lengths(config: TextualTrainingConfig) -> pl.DataFrame:
 
     Only the processor is loaded, so this runs on the CPU without model weights. Examples are
     not limited by `max_sequence_length`, which lets the result show how many would fail.
+    With belief conditioning, every example includes its b_t, the longest prompt the run can
+    see, and a selected sample without a belief record fails.
 
     Args:
         config: Textual training configuration.
 
     Returns:
-        One row per example with `split`, `sample_id`, `tokens`, and `supervised_tokens`.
+        One row per example with `split`, `sample_id`, `tokens`, and `supervised_tokens`, and
+        with belief conditioning the `belief_characters` of its b_t.
     """
     processor, tokenizer = load_text_processors(config.model)
     image_kwargs = build_image_kwargs(config.model)
+    beliefs = load_belief_export(config.belief) if config.belief is not None else None
     frames = []
     for split in ("train", "validation"):
         samples, _ = select_textual_split(config, split)
+        if beliefs is not None:
+            samples = attach_beliefs(samples, beliefs)
         dataset = TransitionTextDataset(
             samples,
             config.data.image_root,
@@ -897,12 +942,21 @@ def scan_sequence_lengths(config: TextualTrainingConfig) -> pl.DataFrame:
             collate_fn=summarize_example_lengths,
         )
         rows = [row for batch in loader for row in batch]
-        frames.append(
-            pl.DataFrame(
-                rows,
-                schema={"sample_id": pl.String, "tokens": pl.Int64, "supervised_tokens": pl.Int64},
-            ).with_columns(pl.lit(split).alias("split"))
-        )
+        lengths = pl.DataFrame(
+            rows,
+            schema={"sample_id": pl.String, "tokens": pl.Int64, "supervised_tokens": pl.Int64},
+        ).with_columns(pl.lit(split).alias("split"))
+        if beliefs is not None:
+            lengths = lengths.join(
+                samples.select(
+                    "sample_id", pl.col("belief").str.len_chars().alias("belief_characters")
+                ),
+                on="sample_id",
+                how="left",
+                validate="1:1",
+                maintain_order="left",
+            )
+        frames.append(lengths)
     return pl.concat(frames)
 
 
@@ -950,7 +1004,11 @@ def verify_and_select_textual_adapter(
 
 @torch.no_grad()
 def evaluate_textual_model(
-    config: TextualTrainingConfig, adapter_dir: Path | None, split: str, output_dir: Path
+    config: TextualTrainingConfig,
+    adapter_dir: Path | None,
+    split: str,
+    output_dir: Path,
+    should_condition_on_belief: bool = False,
 ) -> dict:
     """Generate transitions for a fixed subset and record losses, predictions, and references.
 
@@ -958,18 +1016,31 @@ def evaluate_textual_model(
     and its baseline uses the same subset. Each record holds the supervised loss of the
     reference, the greedy prediction with the inference token limit, both texts, and their
     lengths. Lexical overlap is not computed, because it does not measure whether a
-    predicted transition is semantically correct.
+    predicted transition is semantically correct. Conditioning on b_t requires the belief
+    table of the configuration and a belief record for every selected sample.
 
     Args:
         config: Textual training configuration.
         adapter_dir: Adapter to evaluate, or None to evaluate the base model.
         split: Split to sample from, usually `validation` or `test`.
         output_dir: Directory receiving `predictions.jsonl` and `summary.json`.
+        should_condition_on_belief: Include the configured b_t in every prompt.
 
     Returns:
-        Summary with averaged loss and length statistics.
+        Summary with averaged loss and length statistics, and the belief export with its
+        counts of empty and unparsed beliefs when conditioned on b_t.
     """
     samples, counts = select_textual_split(config, split)
+    belief_metadata = None
+    if should_condition_on_belief:
+        if config.belief is None:
+            raise ValueError("Evaluation with b_t needs a [belief] table in the configuration.")
+        samples = attach_beliefs(samples, load_belief_export(config.belief))
+        belief_metadata = {
+            "export_path": str(config.belief.export_path),
+            "export_sha256": fingerprint_file(config.belief.export_path),
+            "mode": config.belief.mode,
+        } | count_belief_states(samples)
     processor, tokenizer = load_text_processors(config.model)
     model = load_adapted_textual_model(config, adapter_dir)
     metrics = generate_textual_predictions(config, model, processor, tokenizer, samples, output_dir)
@@ -978,6 +1049,7 @@ def evaluate_textual_model(
         "base_model": {"model_id": config.model.model_id, "revision": config.model.revision},
         "split": split,
         "selection": counts,
+        "belief": belief_metadata,
         "metrics": metrics,
     }
     write_json(output_dir / "summary.json", summary)
@@ -993,7 +1065,10 @@ def generate_textual_predictions(
     samples: pl.DataFrame,
     output_dir: Path,
 ) -> dict:
-    """Generate from current screenshots and save a deterministic set of predictions."""
+    """Generate from current screenshots and save a deterministic set of predictions.
+
+    Samples with a `belief` column are prompted with their b_t, which each record keeps.
+    """
     subset = order_deterministically(
         samples, config.runtime.seed, config.evaluation.generation_samples
     )
@@ -1084,6 +1159,7 @@ def generate_textual_predictions(
                     "reference_words": len(reference.split()),
                     "prediction_words": len(prediction.split()),
                 }
+                | ({"belief": record["belief"]} if "belief" in record else {})
             )
         logger.info("Evaluated %d of %d samples", len(records), subset.height)
     output_dir.mkdir(parents=True, exist_ok=True)
