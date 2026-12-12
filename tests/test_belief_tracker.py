@@ -224,7 +224,7 @@ def test_committed_belief_configuration_builds_a_tracker(
     assert tracker.mode == "evu"
     assert isinstance(tracker._text_model, OpenAITextModel)
     assert tracker._text_model.model == "qwen3-vl"
-    assert tracker._text_model.max_tokens == 2048
+    assert tracker._text_model.max_tokens == 4096
 
 
 @pytest.mark.parametrize(
