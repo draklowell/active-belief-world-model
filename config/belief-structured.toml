@@ -1,0 +1,6 @@
+mode = "structured"
+model = "qwen3-vl"
+max_tokens = 4096
+temperature = 0.0
+api_key_env = "OPENAI_API_KEY"
+timeout = 120.0
