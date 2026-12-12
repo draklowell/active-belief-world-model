@@ -81,6 +81,27 @@ def test_cuda_preflight_rejects_cpu_only(monkeypatch: pytest.MonkeyPatch) -> Non
         require_cuda("bf16")
 
 
+def test_cuda_preflight_runs_backward_inside_no_grad(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run a real autograd probe on CPU while mocking CUDA availability and metadata."""
+    probe = torch.ones((16, 16), requires_grad=True)
+    monkeypatch.setattr(torch, "ones", lambda *args, **kwargs: probe)
+    monkeypatch.setattr(torch.version, "cuda", "12.8")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda *, including_emulation: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 9))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "Test L4")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (1024, 2048))
+    monkeypatch.setattr("training.runtime.shutil.which", lambda name: None)
+
+    with torch.no_grad():
+        capabilities = require_cuda("fp32")
+        assert not torch.is_grad_enabled()
+
+    assert capabilities["gpu"] == "Test L4"
+    assert probe.grad is not None and torch.isfinite(probe.grad).all()
+
+
 def test_budget_includes_overhead_and_reserve() -> None:
     """Estimate compute use from measured steps and an explicit hourly rate."""
     budget = estimate_budget(120, 15.0, 600.0, 20.0, 0.2)

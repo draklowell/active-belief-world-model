@@ -38,9 +38,10 @@ def require_cuda(precision: str, attention: str = "sdpa", quantization: str = "n
         layer = bitsandbytes.nn.Linear4bit(64, 64, compute_dtype=dtype, quant_type="nf4").cuda()
         layer(torch.ones((1, 64), device="cuda", dtype=dtype))
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[precision]
-    probe = torch.ones((16, 16), dtype=dtype, device="cuda", requires_grad=True)
-    probe_value = (probe @ probe).mean()
-    probe_value.backward()
+    with torch.enable_grad():
+        probe = torch.ones((16, 16), dtype=dtype, device="cuda", requires_grad=True)
+        probe_value = (probe @ probe).mean()
+        probe_value.backward()
     if not bool(torch.isfinite(probe_value)):
         raise RuntimeError("CUDA execution returned a nonfinite value.")
     torch.cuda.synchronize()
