@@ -130,3 +130,112 @@ def test_probe_has_an_independent_name_and_bounded_schedule(tmp_path: Path) -> N
     assert smoke.evaluation.generation_samples == 1
     assert args.save_steps == args.eval_steps == 2
     assert original.optimization.max_steps is None
+
+
+def test_validation_with_and_without_belief_selects_on_the_mean_loss(tmp_path: Path) -> None:
+    """Log both validation losses and their mean as the loss that selects the best adapter."""
+    pytest.importorskip("peft")
+    pytest.importorskip("transformers")
+    from functools import partial
+
+    from torch.utils.data import Dataset
+    from transformers import Qwen3VLConfig, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+
+    from training.runtime import RunMonitor
+    from training.textual import (
+        VALIDATION_WITH_BELIEF,
+        VALIDATION_WITHOUT_BELIEF,
+        CompletionTrainer,
+        add_textual_lora,
+        build_training_arguments,
+        collate_transition_batch,
+    )
+
+    torch.manual_seed(2026)
+    model_config = Qwen3VLConfig.from_dict(
+        {
+            "text_config": {
+                "vocab_size": 24,
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 8,
+                "rope_parameters": {"rope_type": "default", "mrope_section": [2, 1, 1]},
+            },
+            "vision_config": {
+                "depth": 1,
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_heads": 2,
+                "out_hidden_size": 16,
+                "num_position_embeddings": 16,
+                "deepstack_visual_indexes": [],
+            },
+            "image_token_id": 20,
+            "video_token_id": 21,
+            "vision_start_token_id": 22,
+            "vision_end_token_id": 23,
+        }
+    )
+    model = add_textual_lora(
+        Qwen3VLForConditionalGeneration(model_config),
+        LoraSettings(
+            rank=2, alpha=4, target_modules=r"model\.language_model\.layers\.\d+\.self_attn\.q_proj"
+        ),
+        False,
+        False,
+    )
+    image = {"image_grid_thw": torch.tensor([[1, 2, 2]]), "pixel_values": torch.zeros(4, 1536)}
+
+    def build_example(prompt: list[int], completion: list[int]) -> dict:
+        input_ids = [22, 20, 23, *prompt, *completion]
+        return image | {
+            "sample_id": "trajectory-a/1",
+            "input_ids": input_ids,
+            "attention_mask": [1] * len(input_ids),
+            "mm_token_type_ids": [0, 1] + [0] * (len(input_ids) - 2),
+            "labels": [-100] * (len(input_ids) - len(completion)) + completion,
+        }
+
+    class EncodedExamples(Dataset):
+        def __init__(self, examples: list[dict]) -> None:
+            self.examples = examples
+
+        def __len__(self) -> int:
+            return len(self.examples)
+
+        def __getitem__(self, index: int) -> dict:
+            return self.examples[index]
+
+    with_belief = EncodedExamples([build_example([4, 5, 11, 12, 13], [6, 7, 8])])
+    without_belief = EncodedExamples([build_example([4, 5], [6, 7, 8])])
+    original = load_textual_config(CONFIG)
+    config = original.model_copy(
+        update={
+            "runtime": original.runtime.model_copy(
+                update={"precision": "fp32", "dataloader_workers": 0, "pin_memory": False}
+            ),
+            "output": original.output.model_copy(update={"output_dir": tmp_path}),
+        }
+    )
+    trainer = CompletionTrainer(
+        monitor=RunMonitor(tmp_path, config),
+        model=model,
+        args=build_training_arguments(config, tmp_path),
+        data_collator=partial(collate_transition_batch, pad_token_id=0),
+        train_dataset=with_belief,
+        eval_dataset={
+            VALIDATION_WITH_BELIEF: with_belief,
+            VALIDATION_WITHOUT_BELIEF: without_belief,
+        },
+        processing_class=Qwen3VLProcessor.__new__(Qwen3VLProcessor),
+        callbacks=[],
+    )
+    metrics = trainer.evaluate()
+    losses = (metrics["eval_with_belief_loss"], metrics["eval_without_belief_loss"])
+    assert losses[0] != losses[1]
+    assert metrics["eval_loss"] == pytest.approx(sum(losses) / 2)
+    assert trainer.state.log_history[-1]["eval_loss"] == metrics["eval_loss"]
+    assert trainer.monitor.event_seconds.keys() == {"validation"}
