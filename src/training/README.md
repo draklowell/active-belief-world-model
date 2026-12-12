@@ -270,11 +270,11 @@ An optional `[belief]` table trains π_θ(Δ_t | o_t, a_t, b_t), the textual
 model conditioned on the agent's belief b_t. Without the table, prompts and
 training are unchanged.
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `export_path` | required | JSON Lines belief export |
-| `mode` | `structured` | Tracker mode whose records are used |
-| `dropout` | `0.5` | Probability that a training sample omits b_t |
+| Key           | Default      | Meaning                                      |
+| ------------- | ------------ | -------------------------------------------- |
+| `export_path` | required     | JSON Lines belief export                     |
+| `mode`        | `structured` | Tracker mode whose records are used          |
+| `dropout`     | `0.5`        | Probability that a training sample omits b_t |
 
 Each export record holds `sample_id` (`<trajectory>/<step_id>`), `split`,
 `mode`, `step_id`, `position`, the rendered `belief`, `is_parsed` and
