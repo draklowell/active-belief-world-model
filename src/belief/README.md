@@ -123,7 +123,8 @@ configures the tracker at its root:
 | `timeout`     | `120.0`            | Request timeout in seconds                               |
 
 [`config/belief.toml`](../../config/belief.toml) uses EVU with the base `qwen3-vl` model and
-`max_tokens = 2048`, because the CUWM text stage truncated at 512 tokens in the baseline run.
+`max_tokens = 4096`. The CUWM text stage truncated at 512 tokens in the baseline run, and at
+2048 tokens the E1 replay left 6.0% of `structured` and 7.3% of `evu` updates unparsed.
 
 ### Raw models and LoRA adapters
 
