@@ -1165,3 +1165,33 @@ def test_runs_without_belief_record_no_belief(
     with experiment.start_task("chrome", "task-1"):
         run_step(agent, observation, selection=1)
     assert read_belief_spans(experiment) == []
+
+
+@pytest.mark.parametrize(
+    "name, belief_mode",
+    [
+        ("agent-qwen3vl-cuwm-text.toml", None),
+        ("agent-qwen3vl-belief-structured-text.toml", "structured"),
+        ("agent-qwen3vl-belief-evu-text.toml", "evu"),
+    ],
+)
+def test_committed_text_grid_configurations_build(
+    monkeypatch: pytest.MonkeyPatch, name: str, belief_mode: str | None
+) -> None:
+    """Compose the text-only grid agents with the expected belief tracker mode."""
+    repo_root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(repo_root)
+    for variable in ("OPENAI_BASE_URL", "IMAGE_BASE_URL"):
+        monkeypatch.setenv(variable, "https://inference.test/v1")
+    for variable in ("OPENAI_API_KEY", "IMAGE_API_KEY"):
+        monkeypatch.setenv(variable, "test-key")
+    with (repo_root / "config" / name).open("rb") as config_file:
+        built_agent = Qwen3VLCUWMAgent(tomllib.load(config_file))
+    assert built_agent.selection_input == "text"
+    assert built_agent.num_options == 5
+    if belief_mode is None:
+        assert built_agent._belief_tracker is None
+    else:
+        assert built_agent.belief_targets == ("policy", "world_model")
+        assert built_agent._belief_tracker is not None
+        assert built_agent._belief_tracker.mode == belief_mode
