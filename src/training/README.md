@@ -242,7 +242,8 @@ memory cost of the language head. The vision tower and pretrained weights
 stay frozen. The pinned processor checks found a maximum of 5,146 tokens,
 including the image tokens, and a maximum completion length of 478. The
 default maximum sequence length is 6,144. Longer examples fail without
-truncating the supervision.
+truncating the supervision. The belief-conditioned template raises the limit to 8,192, because
+b_t adds up to about 3,000 tokens; no example is truncated in either case.
 
 The BF16 template is `config/training/textual.toml` and the NF4 template is
 `config/training/textual_qlora.toml`. The default rank is 16, alpha 32,
@@ -262,6 +263,47 @@ cuwm scripts/train_textual.py --config /content/cuwm-textual.toml --resume
 For a fresh-runtime recovery drill, start a new smoke run with
 `--smoke --stop-after-step 2`. Recreate the same configuration and continue
 with `--smoke --resume-smoke`.
+
+### Belief conditioning
+
+An optional `[belief]` table trains π_θ(Δ_t | o_t, a_t, b_t), the textual
+model conditioned on the agent's belief b_t. Without the table, prompts and
+training are unchanged.
+
+| Key           | Default      | Meaning                                      |
+| ------------- | ------------ | -------------------------------------------- |
+| `export_path` | required     | JSON Lines belief export                     |
+| `mode`        | `structured` | Tracker mode whose records are used          |
+| `dropout`     | `0.5`        | Probability that a training sample omits b_t |
+
+Each export record holds `sample_id` (`<trajectory>/<step_id>`), `split`,
+`mode`, `step_id`, `position`, the rendered `belief`, `is_parsed` and
+`num_claims`. Samples are selected exactly as without beliefs, then joined
+on `sample_id`. A selected sample without a record of the mode, or with a
+record of another split, fails and is named. The rendered belief fills the
+`belief` variable of the transition template, so a prompt with b_t equals the
+belief-conditioned agent request and the E1 belief condition, and an empty
+belief renders the prompt without b_t. Records whose tracker update did not
+parse keep the previous belief and are used as they are.
+
+Belief dropout omits b_t from a training sample when the SHA-256 position of
+its seeded identifier is below `dropout`, so the choice is fixed across
+epochs and resumptions, and one adapter serves prompts with and without b_t.
+Validation loss is measured on every validation sample with b_t
+(`eval_with_belief_loss`) and without it (`eval_without_belief_loss`); their
+mean is `eval_loss`, which selects the best adapter. Generated validation
+samples include b_t. `run.json` and the adapter's `training_metadata.json`
+record the export path and SHA-256, the mode, the dropout probability, the
+realized omitted fraction, and the numbers of empty and unparsed beliefs.
+
+b_t is never truncated. `--check-data` encodes every sample with b_t and
+lists the samples above `max_sequence_length`, on which training would fail.
+`scripts/evaluate_textual.py --with-belief` evaluates any adapter with b_t
+from the configured export, and without the flag evaluates it without b_t.
+
+`config/training/textual_belief.toml` is the T2 template. It repeats the
+settings of the T1 Colab run, two epochs and a 12,000 s budget included,
+and reads the export from `cuwm/beliefs/belief_export.jsonl` on Drive.
 
 ## Visual training
 
@@ -339,7 +381,10 @@ Runtime and storage settings can be adjusted for a fresh session.
    commit, run name and archive location. Run the cells in order.
 2. Start with `preflight`, then use `smoke` and `profile` after choosing a GPU.
    Authorize `train` only after checking the budget. Use `resume` with the
-   original run name and schedule after an interruption.
+   original run name and schedule after an interruption. For a
+   belief-conditioned run, set `TEMPLATE`, `RUN_NAME`, `MAX_EPOCHS`,
+   `MAX_MINUTES` and `BELIEF_EXPORT` as the textual notebook describes, and
+   run `check-data`, which needs no GPU, before `smoke`.
 3. Use `export` to package the persisted run without initializing CUDA. Open
    the [results notebook](../../notebooks/06_cuwm_training_results.ipynb) to
    inspect loss, learning rate, gradient norms, profiling and fixed validation

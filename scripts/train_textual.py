@@ -3,6 +3,7 @@ import logging
 import sys
 from pathlib import Path
 
+from training.beliefs import condition_on_beliefs
 from training.config import TextualTrainingConfig, load_textual_config
 from training.selection import select_textual_split
 from training.transition_text import build_transition_messages
@@ -13,6 +14,9 @@ logger = logging.getLogger(__name__)
 def check_textual_config(config: TextualTrainingConfig) -> None:
     """Validate data selection and prompt rendering without model weights or CUDA.
 
+    With belief conditioning, every selected sample must have a belief record, and the logged
+    prompt includes b_t when a training sample keeps a nonempty one.
+
     Args:
         config: Textual training configuration.
     """
@@ -22,7 +26,15 @@ def check_textual_config(config: TextualTrainingConfig) -> None:
         logger.info("Selected %s transitions: %s", split, counts)
         if samples[split].is_empty():
             raise ValueError(f"The {split} selection is empty.")
-    record = samples["train"].row(0, named=True)
+    if config.belief is not None:
+        samples["train"], samples["validation"], belief_metadata = condition_on_beliefs(
+            config.belief, samples["train"], samples["validation"], config.runtime.seed
+        )
+        logger.info("Belief conditioning: %s", belief_metadata)
+    record = next(
+        (row for row in samples["train"].iter_rows(named=True) if row.get("belief")),
+        samples["train"].row(0, named=True),
+    )
     screenshot = config.data.image_root / record["current_screenshot"]
     if not screenshot.is_file():
         raise FileNotFoundError(f"Screenshot {screenshot} does not exist; check image_root.")
@@ -82,14 +94,25 @@ def main() -> None:
         path = config.output.output_dir / f"{config.output.run_name}_sequence_lengths.parquet"
         path.parent.mkdir(parents=True, exist_ok=True)
         lengths.write_parquet(path)
+        too_long = lengths.filter(lengths["tokens"] > config.model.max_sequence_length)
         logger.info(
-            "Token lengths: max %d, 99th percentile %d, %d examples above %d; saved to %s",
+            "Token lengths%s: max %d, 99th percentile %d, %d examples above %d; saved to %s",
+            " with b_t on every example" if config.belief is not None else "",
             lengths["tokens"].max(),
             lengths["tokens"].quantile(0.99),
-            lengths.filter(lengths["tokens"] > config.model.max_sequence_length).height,
+            too_long.height,
             config.model.max_sequence_length,
             path,
         )
+        if not too_long.is_empty():
+            logger.warning(
+                "Training fails on these %d examples longer than max_sequence_length %d; b_t "
+                "is never truncated, so raise the limit, lower max_pixels, or shorten the "
+                "beliefs: %s",
+                too_long.height,
+                config.model.max_sequence_length,
+                ", ".join(f"{row['split']}:{row['sample_id']}" for row in too_long.to_dicts()),
+            )
         return
     run_mode = next(
         (name for name in ("smoke", "profile", "overfit") if getattr(args, name)), "train"

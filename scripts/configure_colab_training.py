@@ -36,6 +36,7 @@ def main() -> None:
     parser.add_argument("--units-per-hour", type=float)
     parser.add_argument("--visual-max-size", type=int)
     parser.add_argument("--precision", choices=("bf16", "fp16", "fp32"))
+    parser.add_argument("--belief-export", type=Path)
     args = parser.parse_args()
     source = args.template or Path(f"config/training/{args.stage}.toml")
     data = tomllib.loads(source.read_text())
@@ -61,6 +62,8 @@ def main() -> None:
         data["runtime"]["colab_units_per_hour"] = args.units_per_hour
     if args.precision is not None:
         data["runtime"]["precision"] = args.precision
+    if args.stage == "textual" and args.belief_export is not None:
+        data.setdefault("belief", {})["export_path"] = str(args.belief_export)
     if args.stage == "visual" and args.visual_max_size is not None:
         data["model"]["max_size"] = args.visual_max_size
     model = TextualTrainingConfig if args.stage == "textual" else VisualTrainingConfig

@@ -24,9 +24,12 @@ def build_transition_messages(record: dict, prompt_set: str) -> list[dict]:
     The structure matches the OpenAI-compatible request of the inference client: an empty
     system message followed by one user message with the screenshot before the rendered
     transition prompt. The next screenshot and the annotated transition are never included.
+    A record with a `belief` renders the prompt that the belief-conditioned agent sends; an
+    absent, null, or empty belief renders the prompt without b_t.
 
     Args:
-        record: Manifest record with `action`, `gui_description`, and optional `app_name`.
+        record: Manifest record with `action`, `gui_description`, and optional `app_name` and
+            rendered `belief`.
         prompt_set: CUWM prompt template directory.
 
     Returns:
@@ -38,6 +41,7 @@ def build_transition_messages(record: dict, prompt_set: str) -> list[dict]:
         record["action"],
         gui_description=record["gui_description"],
         app_name=record.get("app_name"),
+        belief=record.get("belief"),
     )
     return [
         {"role": "system", "content": [{"type": "text", "text": ""}]},

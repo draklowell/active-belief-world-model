@@ -6,6 +6,7 @@ from jinja2 import TemplateNotFound
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from prompts import environment
+from training.prompt_templates import template_variables
 
 CANONICAL_COLUMNS = (
     "sample_id",
@@ -400,6 +401,20 @@ class TextualEvaluationSettings(ConfigTable):
     generation_batch_size: int = Field(default=4, gt=0)
 
 
+class BeliefSettings(ConfigTable):
+    """Belief export that conditions the textual model on b_t, and the b_t training dropout.
+
+    Attributes:
+        export_path: JSON Lines belief export with one record per sample and tracker mode.
+        mode: Belief tracker mode whose records condition the prompts.
+        dropout: Probability that a training sample omits b_t, chosen once per sample.
+    """
+
+    export_path: Path
+    mode: str = Field(default="structured", min_length=1)
+    dropout: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
 class TextualTrainingConfig(ConfigTable):
     """Complete configuration of Qwen3-VL LoRA supervised fine-tuning.
 
@@ -411,6 +426,7 @@ class TextualTrainingConfig(ConfigTable):
         runtime: Precision, memory, data loading, and seed.
         evaluation: Validation and generation evaluation.
         output: Run directory and checkpoints.
+        belief: Belief conditioning of the prompts, or None for prompts without b_t.
     """
 
     model: TextualModelSettings
@@ -420,6 +436,19 @@ class TextualTrainingConfig(ConfigTable):
     runtime: RuntimeSettings = RuntimeSettings()
     evaluation: TextualEvaluationSettings = TextualEvaluationSettings()
     output: OutputSettings
+    belief: BeliefSettings | None = None
+
+    @model_validator(mode="after")
+    def check_belief_prompt(self) -> TextualTrainingConfig:
+        """Require a transition template with a belief input when belief conditioning is set.
+
+        Returns:
+            The validated configuration.
+        """
+        template = f"{self.model.prompt_set}/textual_state_transition.j2"
+        if self.belief is not None and "belief" not in template_variables(template):
+            raise ValueError(f"Prompt set {self.model.prompt_set!r} has no belief input.")
+        return self
 
 
 class VisualModelSettings(ConfigTable):
