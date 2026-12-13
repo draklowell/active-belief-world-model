@@ -513,6 +513,17 @@ def build_records(items: list[EvaluationItem]) -> tuple[list[dict], list[dict]]:
     return predictions, judgments
 
 
+def test_per_item_table_reads_belief_characters_past_the_inference_window() -> None:
+    items = [build_item(f"a/{step}", "a", "Chrome", step) for step in range(1, 102)]
+    predictions, judgments = build_records(items)
+
+    table = build_per_item_table(items, predictions, judgments)
+
+    freeform = table.filter(pl.col("condition") == "freeform")
+    assert freeform["belief_characters"].null_count() == 0
+    assert freeform["belief_characters"].unique().to_list() == [10]
+
+
 def test_per_item_table_rejects_an_incomplete_stage() -> None:
     items = [build_item("a/1", "a", "Chrome", 1)]
     predictions, judgments = build_records(items)
