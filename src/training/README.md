@@ -336,6 +336,25 @@ cuwm scripts/train_visual.py --config /content/cuwm-visual.toml --resume
 For the visual recovery drill, use `--smoke --stop-after-step 1`, then
 `--smoke --resume-smoke` in a fresh runtime with the same settings.
 
+Evaluation renders a split with the base checkpoint or an adapter. Omit
+`--adapter` for the base condition; the records are appended to `samples.jsonl`
+so `--resume` continues an interrupted run.
+
+```bash
+cuwm scripts/evaluate_visual.py --config /content/cuwm-visual.toml \
+  --split test --expected-items 317 --preflight --output-dir out/preflight
+cuwm scripts/evaluate_visual.py --config /content/cuwm-visual.toml \
+  --split test --limit 317 --output-dir out/base
+cuwm scripts/evaluate_visual.py --config /content/cuwm-visual.toml \
+  --split test --limit 317 --adapter /models/visual/best_adapter --output-dir out/t3
+cuwm scripts/compare_visual_conditions.py --condition base=out/base/samples.jsonl \
+  --condition t3=out/t3/samples.jsonl --output-dir out
+```
+
+The comparison pairs the two conditions on `sample_id`, adds the recorded
+unedited input, and writes `comparison.json` and `comparison.md` with clustered
+bootstrap intervals and exact sign tests.
+
 ## Profiling and checkpoints
 
 Start with BF16 on an available A100 or H100. For textual training on an L4,
