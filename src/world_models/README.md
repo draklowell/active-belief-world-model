@@ -300,6 +300,20 @@ served name `qwen3-vl-cuwm`; see the
 [training handoff](../training/README.md#export-and-handoff) writes `lora_path` for a trained
 adapter.
 
+`config/cuwm-vllm-omni-t3.toml` keeps the base text model and requests the trained visual
+adapter T3 with every edit. Its `lora_path` points into the `huggingface-cache` Modal Volume,
+which the inference server mounts at `/root/.cache/huggingface`, so T3's `best_adapter` must be
+uploaded to `/adapters/t3-visual-cuwm-r16` in that Volume of each Modal account that serves the
+image model:
+
+```bash
+MODAL_PROFILE=<account> modal volume put huggingface-cache best_adapter /adapters/t3-visual-cuwm-r16
+```
+
+The OSWorld image grid uses it through the six `agent-qwen3vl-*-image-t3.toml` and
+`agent-qwen3vl-*-image-text-t3.toml` agent configurations, one per `selection_input` and belief
+tracker mode.
+
 ### Deployment
 
 Deploy stable-diffusion.cpp with the desired image-editing model and support for
