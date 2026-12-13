@@ -104,7 +104,9 @@ E1-SFT reruns the `predict` and `judge` stages with the LoRA adapters T1 (no b_t
 T2 (b_t in 50% of the training samples) in place of the base π_θ, on the same 339 test steps and
 E1's cached beliefs, so every result pairs with E1 item by item. No tracker is called. One
 Colab A100 80GB session runs it, with the servers on localhost; `notebooks/07_e1_sft_colab.ipynb`
-drives it.
+drives it. Its `full` mode runs the checks, the predictions, the judge and the analysis in one
+run of all cells, writes the results archive to Drive and then releases the runtime; the
+separate modes remain for diagnosis.
 
 | Arm run directory | Adapter | Belief cache                                               | Reported cells                 |
 | ----------------- | ------- | ---------------------------------------------------------- | ------------------------------ |
