@@ -1,10 +1,15 @@
+import json
 import os
 import signal
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import httpx
 import pytest
 
 from transition_eval.model_files import (
@@ -20,6 +25,7 @@ from transition_eval.serving import (
     read_pid,
     start_server,
     stop_server,
+    wait_until_ready,
 )
 
 VLLM = Path("/envs/vllm/bin/vllm")
@@ -140,3 +146,63 @@ def test_aria2_download_verifies_large_files_with_their_digest(tmp_path: Path) -
     )
     assert option_values(small, "--dir")[0] == str(tmp_path / "sub")
     assert option_values(small, "--out")[0] == "params.json"
+
+
+class FakeVllmHandler(BaseHTTPRequestHandler):
+    """Answers /health and an authenticated /v1/models like a vLLM server serving two models."""
+
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            self.reply(200, b"")
+        elif self.headers.get("Authorization") == "Bearer session-key":
+            models = [{"id": "qwen3-vl"}, {"id": "t1"}]
+            self.reply(200, json.dumps({"data": models}).encode())
+        else:
+            self.reply(401, b"{}")
+
+    def reply(self, status: int, body: bytes) -> None:
+        self.send_response(status)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def fake_server() -> Iterator[int]:
+    server = HTTPServer(("127.0.0.1", 0), FakeVllmHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server.server_address[1]
+    server.shutdown()
+
+
+def test_ready_server_lists_every_expected_name(fake_server: int, tmp_path: Path) -> None:
+    served = wait_until_ready(
+        os.getpid(), fake_server, "session-key", {"qwen3-vl", "t1"}, tmp_path / "log", 10
+    )
+
+    assert served == ["qwen3-vl", "t1"]
+
+
+def test_server_without_an_adapter_is_reported_by_name(fake_server: int, tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match=r"does not serve \['t2'\]"):
+        wait_until_ready(
+            os.getpid(), fake_server, "session-key", {"qwen3-vl", "t1", "t2"}, tmp_path / "log", 10
+        )
+
+
+def test_wrong_session_key_is_an_error_not_a_wait(fake_server: int, tmp_path: Path) -> None:
+    with pytest.raises(httpx.HTTPStatusError):
+        wait_until_ready(os.getpid(), fake_server, "other-key", {"t1"}, tmp_path / "log", 10)
+
+
+def test_server_that_exited_during_startup_shows_the_log_tail(tmp_path: Path) -> None:
+    log = tmp_path / "vllm.log"
+    log.write_text("loading\nValueError: LoRA rank 32 is greater than max_lora_rank 16\n")
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait()
+
+    with pytest.raises(RuntimeError, match="LoRA rank 32"):
+        wait_until_ready(process.pid, 9, "session-key", {"t1"}, log, 10)
