@@ -127,7 +127,11 @@ def main() -> None:
 
         run_dir = adapter_dir.parent
         evaluate_visual_model(
-            config, adapter_dir, run_dir / "validation", should_compare_frozen=args.smoke
+            config,
+            adapter_dir,
+            run_dir / "validation",
+            should_compare_frozen=args.smoke,
+            limit=config.evaluation.generation_samples,
         )
         publish_run_artifacts(run_dir, config.output)
     logger.info("Saved the final adapter to %s", adapter_dir)
