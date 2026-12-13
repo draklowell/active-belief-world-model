@@ -19,7 +19,7 @@ from diffusers.schedulers.scheduling_flow_match_euler_discrete import (
     FlowMatchEulerDiscreteScheduler,
 )
 from peft import LoraConfig, get_peft_model_state_dict, set_peft_model_state_dict
-from PIL import ImageChops
+from PIL import Image, ImageChops
 from safetensors.torch import load_file, save_file
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
@@ -27,7 +27,7 @@ from torch.utils.data import DataLoader, Dataset
 from experiment_log import write_json
 from training.config import LoraSettings, VisualModelSettings, VisualTrainingConfig
 from training.flow_matching import flux2_edit_loss, sample_flux2_timestep
-from training.images import load_rgb_image, prepare_edit_pair
+from training.images import load_rgb_image, pad_to_multiple, prepare_edit_pair, resize_within
 from training.latent_cache import cache_entry_path, fingerprint_values, transition_cache_key
 from training.metrics import aggregate_metrics, realization_metrics
 from training.persistence import publish_checkpoint, publish_run_artifacts, restore_run
@@ -58,6 +58,7 @@ TRAINING_METADATA_FILE = "training_metadata.json"
 BEST_ADAPTER_DIR = "best_adapter"
 CACHE_FORMAT = "flux2-klein-normalized-mode-bf16-v1"
 REFERENCE_AREA_LIMIT = 1024 * 1024
+SCREENSHOT_COLUMNS = ("current_screenshot", "next_screenshot")
 
 
 def encoder_fingerprint(settings: VisualModelSettings) -> str:
@@ -117,6 +118,7 @@ class EditTransitionDataset(Dataset):
         path = self.cache_path(record, instruction)
         item = {
             "sample_id": record["sample_id"],
+            "trajectory_id": record["trajectory_id"],
             "instruction": instruction,
             "cache_path": path,
         }
@@ -653,27 +655,154 @@ def train_visual_model(
     return adapter_dir
 
 
+def check_visual_split(
+    config: VisualTrainingConfig, split: str, expected_items: int | None = None
+) -> dict:
+    """Check on CPU that every selected transition of a split can be rendered by FLUX.2.
+
+    Reads only image headers, applies the evaluation geometry, and fails with the offending
+    sample identifiers when the item count differs from `expected_items`, a screenshot is
+    missing, the two screenshots differ in size, the label is empty, or the padded source
+    exceeds the FLUX.2 reference area limit.
+
+    Args:
+        config: Visual configuration whose data paths and geometry the evaluation uses.
+        split: Split name, such as `test`.
+        expected_items: Required number of selected transitions, or None to skip the check.
+
+    Returns:
+        Split name, selection counts, item and trajectory counts, the largest padded area,
+        and the padded sizes with their item counts.
+    """
+    samples, counts = select_visual_split(config, split)
+    problems: dict[str, list[str]] = {
+        "missing_screenshot": [],
+        "size_mismatch": [],
+        "empty_text_description": [],
+        "area_limit": [],
+    }
+    padded_sizes: dict[str, int] = {}
+    largest_area = 0
+    for record in samples.iter_rows(named=True):
+        sample_id = record["sample_id"]
+        if not (record["text_description"] or "").strip():
+            problems["empty_text_description"].append(sample_id)
+        paths = [config.data.image_root / record[name] for name in SCREENSHOT_COLUMNS]
+        if not all(screenshot.is_file() for screenshot in paths):
+            problems["missing_screenshot"].append(sample_id)
+            continue
+        sizes = set()
+        for screenshot in paths:
+            with Image.open(screenshot) as image:
+                sizes.add(image.size)
+        if len(sizes) != 1:
+            problems["size_mismatch"].append(sample_id)
+            continue
+        padded = pad_to_multiple(
+            resize_within(Image.new("L", sizes.pop()), config.model.max_size),
+            config.model.padding_multiple,
+        )
+        area = padded.width * padded.height
+        largest_area = max(largest_area, area)
+        label = f"{padded.width}x{padded.height}"
+        padded_sizes[label] = padded_sizes.get(label, 0) + 1
+        if area > REFERENCE_AREA_LIMIT:
+            problems["area_limit"].append(sample_id)
+    failures = {name: sample_ids for name, sample_ids in problems.items() if sample_ids}
+    if expected_items is not None and samples.height != expected_items:
+        failures["item_count"] = [f"selected {samples.height}, expected {expected_items}"]
+    if failures:
+        raise ValueError(f"Visual {split} split fails the evaluation preflight: {failures}")
+    return {
+        "split": split,
+        "selection": counts,
+        "item_count": samples.height,
+        "trajectories": samples["trajectory_id"].n_unique(),
+        "max_size": config.model.max_size,
+        "largest_padded_area": largest_area,
+        "area_limit": REFERENCE_AREA_LIMIT,
+        "padded_sizes": padded_sizes,
+    }
+
+
+def read_completed_records(results_path: Path) -> list[dict]:
+    """Read the per-item records of an interrupted evaluation, ignoring a partial last line.
+
+    Args:
+        results_path: `samples.jsonl` of the evaluation, which may not exist yet.
+
+    Returns:
+        Complete records in their original order.
+    """
+    if not results_path.is_file():
+        return []
+    lines = results_path.read_text().splitlines(keepends=True)
+    return [json.loads(line) for line in lines if line.endswith("\n")]
+
+
 @torch.no_grad()
 def evaluate_visual_model(
     config: VisualTrainingConfig,
-    adapter_dir: Path,
+    adapter_dir: Path | None,
     output_dir: Path,
     should_compare_frozen: bool = False,
+    split: str = "validation",
+    limit: int | None = None,
+    should_offload: bool = True,
+    should_resume: bool = False,
 ) -> dict:
-    """Generate a deterministic validation subset on the production Klein checkpoint.
+    """Generate a deterministic subset of a split on the production Klein checkpoint.
 
-    The smoke comparison disables the LoRA and repeats the same first edit and seed.
-    Its output difference is evidence that the adapter affected generation. Visual
-    usefulness still requires inspecting the saved screenshots.
+    Without an adapter the distilled checkpoint renders unchanged, which is the base
+    condition. Each item record is appended to `samples.jsonl` as soon as it is rendered. A
+    resumed run skips the recorded `sample_id`s and raises a ValueError when the directory
+    holds an evaluation with other settings; otherwise earlier records are discarded. The
+    smoke comparison disables the LoRA and repeats the first edit and seed; its output
+    difference is evidence that the adapter affected generation.
+
+    Args:
+        config: Visual configuration with the inference checkpoint and evaluation settings.
+        adapter_dir: Directory with the diffusers LoRA weights, or None for the base model.
+        output_dir: Directory for rendered images, `samples.jsonl`, and `summary.json`.
+        should_compare_frozen: Repeat the first item with the LoRA disabled.
+        split: Split to render, such as `validation` or `test`.
+        limit: Number of deterministically ordered items to render, or None for all.
+        should_offload: Keep idle pipeline components in CPU memory between calls.
+        should_resume: Keep the complete records of an earlier run with the same settings.
+
+    Returns:
+        Evaluation provenance, timing, and the aggregated metrics of all recorded items.
     """
     require_cuda(config.runtime.precision)
-    samples, counts = select_visual_split(config, "validation")
-    subset = order_deterministically(
-        samples, config.runtime.seed, config.evaluation.generation_samples
-    )
-    output_dir.mkdir(parents=True, exist_ok=True)
+    samples, counts = select_visual_split(config, split)
+    subset = order_deterministically(samples, config.runtime.seed, limit)
     if subset.is_empty():
-        raise ValueError("Visual inference validation requires a nonempty validation subset.")
+        raise ValueError(f"Visual inference evaluation requires a nonempty {split} subset.")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    identity = {
+        "condition": "base" if adapter_dir is None else "lora",
+        "adapter": None if adapter_dir is None else str(adapter_dir),
+        "checkpoint": config.model.inference_model_id,
+        "revision": config.model.inference_revision,
+        "split": split,
+        "item_count": subset.height,
+        "max_size": config.model.max_size,
+        "sampling_steps": config.evaluation.sampling_steps,
+        "guidance_scale": config.evaluation.guidance_scale,
+        "generation_seed": config.evaluation.generation_seed,
+    }
+    identity_path = output_dir / "evaluation.json"
+    if (
+        should_resume
+        and identity_path.is_file()
+        and json.loads(identity_path.read_text()) != identity
+    ):
+        raise ValueError(f"{output_dir} holds an evaluation with other settings.")
+    write_json(identity_path, identity)
+    results_path = output_dir / "samples.jsonl"
+    records = read_completed_records(results_path) if should_resume else []
+    results_path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    completed = {record["sample_id"] for record in records}
     started = time.monotonic()
     pipeline = Flux2KleinPipeline.from_pretrained(
         config.model.inference_model_id,
@@ -682,15 +811,20 @@ def evaluate_visual_model(
     )
     if not pipeline.config["is_distilled"]:
         raise ValueError("Visual handoff validation requires the configured distilled checkpoint.")
-    pipeline.load_lora_weights(
-        str(adapter_dir), weight_name=DIFFUSERS_WEIGHTS_FILE, use_safetensors=True
-    )
-    pipeline.enable_model_cpu_offload()
+    if adapter_dir is not None:
+        pipeline.load_lora_weights(
+            str(adapter_dir), weight_name=DIFFUSERS_WEIGHTS_FILE, use_safetensors=True
+        )
+    if should_offload:
+        pipeline.enable_model_cpu_offload()
+    else:
+        pipeline.to("cuda")
     dataset = EditTransitionDataset(subset, config.data.image_root, config.model)
-    records: list[dict] = []
     adapted_change = None
-    results_path = output_dir / "samples.jsonl"
     for index in range(len(dataset)):
+        if dataset.records[index]["sample_id"] in completed:
+            continue
+        item_started = time.monotonic()
         item = dataset[index]
         current, target = item["reference"], item["target"]
         crop_box = (0, 0, *item["content_size"])
@@ -727,30 +861,28 @@ def evaluate_visual_model(
             filename = f"{index:03d}-{role}.png"
             image.save(output_dir / filename)
             files[role] = filename
-        records.append(
-            {
-                "sample_id": item["sample_id"],
-                "instruction": item["instruction"],
-                "seed": seed,
-                "files": files,
-                "metrics": realization_metrics(
-                    images["prediction"],
-                    images["target"],
-                    images["source"],
-                    config.evaluation.change_threshold,
-                ),
-            }
-        )
-        logger.info("Rendered validation sample %d of %d for FLUX.2", index + 1, len(dataset))
-    results_path.write_text("".join(json.dumps(record) + "\n" for record in records))
-    summary = {
-        "adapter": str(adapter_dir),
-        "checkpoint": config.model.inference_model_id,
-        "revision": config.model.inference_revision,
-        "split": "validation",
+        record = {
+            "sample_id": item["sample_id"],
+            "trajectory_id": item["trajectory_id"],
+            "instruction": item["instruction"],
+            "seed": seed,
+            "files": files,
+            "render_seconds": time.monotonic() - item_started,
+            "metrics": realization_metrics(
+                images["prediction"],
+                images["target"],
+                images["source"],
+                config.evaluation.change_threshold,
+            ),
+        }
+        with results_path.open("a") as results_file:
+            results_file.write(json.dumps(record) + "\n")
+        records.append(record)
+        logger.info("Rendered %s sample %d of %d for FLUX.2", split, index + 1, len(dataset))
+    summary = identity | {
+        "cpu_offload": should_offload,
         "selection": counts,
-        "sampling_steps": config.evaluation.sampling_steps,
-        "guidance_scale": config.evaluation.guidance_scale,
+        "resumed_items": len(completed),
         "seconds": time.monotonic() - started,
         "different_with_adapter": adapted_change is not None if should_compare_frozen else None,
         "metrics": aggregate_metrics([record["metrics"] for record in records]),
