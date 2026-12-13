@@ -35,7 +35,7 @@ def build_per_item_table(
     item_table = pl.DataFrame([asdict(item) for item in items]).drop(
         "instruction", "current_screenshot", "action", "gui_description", "label"
     )
-    prediction_table = pl.DataFrame(predictions).select(
+    prediction_table = pl.DataFrame(predictions, infer_schema_length=None).select(
         "condition",
         "sample_id",
         "history_steps",
