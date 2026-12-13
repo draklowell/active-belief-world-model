@@ -1195,3 +1195,45 @@ def test_committed_text_grid_configurations_build(
         assert built_agent.belief_targets == ("policy", "world_model")
         assert built_agent._belief_tracker is not None
         assert built_agent._belief_tracker.mode == belief_mode
+
+
+@pytest.mark.parametrize(
+    "name, selection_input, belief_mode",
+    [
+        ("agent-qwen3vl-cuwm-image-t3.toml", "image", None),
+        ("agent-qwen3vl-belief-evu-image-t3.toml", "image", "evu"),
+        ("agent-qwen3vl-belief-structured-image-t3.toml", "image", "structured"),
+        ("agent-qwen3vl-cuwm-image-text-t3.toml", "image_text", None),
+        ("agent-qwen3vl-belief-evu-image-text-t3.toml", "image_text", "evu"),
+        ("agent-qwen3vl-belief-structured-image-text-t3.toml", "image_text", "structured"),
+    ],
+)
+def test_committed_image_grid_configurations_build(
+    monkeypatch: pytest.MonkeyPatch, name: str, selection_input: str, belief_mode: str | None
+) -> None:
+    """Compose the image grid agents with the base text model and the T3 image adapter."""
+    repo_root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(repo_root)
+    for variable in ("OPENAI_BASE_URL", "IMAGE_BASE_URL"):
+        monkeypatch.setenv(variable, "https://inference.test/v1")
+    for variable in ("OPENAI_API_KEY", "IMAGE_API_KEY"):
+        monkeypatch.setenv(variable, "test-key")
+    with (repo_root / "config" / name).open("rb") as config_file:
+        built_agent = Qwen3VLCUWMAgent(tomllib.load(config_file))
+    assert built_agent.selection_input == selection_input
+    assert built_agent.num_options == 5
+    world_model = built_agent._world_model
+    assert isinstance(world_model, CUWM)
+    assert isinstance(world_model._text_model, OpenAITextModel)
+    assert world_model._text_model.model == "qwen3-vl"
+    assert isinstance(world_model._image_model, VLLMOmniImageModel)
+    _, fields = world_model._image_model.build_edit_request("Edit")
+    assert json.loads(str(fields["lora"]))["path"] == (
+        "/root/.cache/huggingface/adapters/t3-visual-cuwm-r16"
+    )
+    if belief_mode is None:
+        assert built_agent._belief_tracker is None
+    else:
+        assert built_agent.belief_targets == ("policy", "world_model")
+        assert built_agent._belief_tracker is not None
+        assert built_agent._belief_tracker.mode == belief_mode
