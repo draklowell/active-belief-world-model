@@ -184,7 +184,9 @@ every analysis. vLLM 0.34.0, the version of E1's image `vllm/vllm-openai:v0.34.0
 its CUDA 13.0 wheels need driver 580.65 or newer and glibc 2.39 for this lock).
 The lock uses `cuda-toolkit[cccl,nvcc]` to match the compiler and headers to the CUDA runtime.
 The notebook sets `CUDA_HOME` to the vLLM environment's `nvidia/cu13` directory so FlashInfer
-uses that compiler when building its sampling kernels. Models are fetched
+uses that compiler when building its sampling kernels. The CUDA wheel ships
+`lib/libcudart.so.13`. The notebook adds the `libcudart.so` linker name and puts that directory
+on both the build and runtime library paths for the Colab processes. Models are fetched
 at E1's revisions into local directories by `scripts/download_model_snapshot.py` and served by path with
 E1's flags (`src/transition_eval/serving.py`); the Qwen3-VL server adds `--enable-lora --max-lora-rank 16 --max-loras 2 --lora-modules t1=... t2=...`. Neither model is gated, so no Hugging
 Face token is needed. The servers bind to 127.0.0.1 and require a random per-session key that the
