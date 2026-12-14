@@ -206,3 +206,13 @@ def test_server_that_exited_during_startup_shows_the_log_tail(tmp_path: Path) ->
 
     with pytest.raises(RuntimeError, match="LoRA rank 32"):
         wait_until_ready(process.pid, 9, "session-key", {"t1"}, log, 10)
+
+
+def test_startup_detects_an_exited_child_before_it_is_reaped(tmp_path: Path) -> None:
+    log = tmp_path / "vllm.log"
+    log.write_text("RuntimeError: Ninja build failed\n")
+    with subprocess.Popen([sys.executable, "-c", "raise SystemExit(1)"]) as process:
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+        with pytest.raises(RuntimeError, match="Ninja build failed"):
+            wait_until_ready(process.pid, 9, "session-key", {"t1"}, log, 1)
+        assert process.wait() == 1

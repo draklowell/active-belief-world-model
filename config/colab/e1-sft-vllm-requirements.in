@@ -1,1 +1,2 @@
+cuda-toolkit[cccl,nvcc]==13.0.3.0
 vllm==0.34.0

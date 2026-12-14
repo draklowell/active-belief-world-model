@@ -129,19 +129,22 @@ def build_server_environment(vllm: Path, api_key: str) -> dict[str, str]:
 
 
 def is_process_alive(pid: int) -> bool:
-    """Tell whether a process exists.
+    """Check a server for exit, including a child still waiting to be reaped.
 
     Args:
         pid: Process identifier.
 
     Returns:
-        True when signal 0 can be delivered to the process.
+        True for a running child or a reachable server started by another process.
     """
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
+    except ChildProcessError:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
 
 
 def read_pid(pid_file: Path) -> int | None:
