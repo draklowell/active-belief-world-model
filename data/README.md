@@ -175,17 +175,21 @@ without it.
 ### Teacher server
 
 The teacher runs on vLLM through the project's inference server launcher, on a Colab G4 GPU
-with an A100 80GB as backup:
+with an A100 80GB as backup. The 3,312 labels of `data/interim/cuwm/labels.jsonl` were written
+by `Qwen/Qwen3.5-35B-A3B-FP8` on an A100 on 2026-11-29. `Qwen/Qwen3-VL-30B-A3B-Instruct-FP8`
+served only the pilot labels:
 
 ```bash
 uv run python scripts/host_inference_server.py \
-  --config config/inference-server-cuwm-teacher.toml --backend colab
+  --config config/inference-server-cuwm-teacher-qwen35.toml --backend colab
 ```
 
 Use `--gpu gpu/A100 --high-mem` for the backup: without `--high-mem` Colab assigns the
 standard machine shape with an A100 40GB, too small for the FP8 teacher. The launcher needs the
 `colab` CLI logged in and `TAILSCALE_AUTH_KEY` and `HF_TOKEN` in `.env`. The server joins
 Tailscale as `teacher-server`, so clients use `http://teacher-server:8000/v1`.
+
+The pilot teacher configuration `config/inference-server-cuwm-teacher.toml` sets:
 
 | Setting in `config/inference-server-cuwm-teacher.toml` | Value                                      | Reason                                                   |
 | ------------------------------------------------------ | ------------------------------------------ | -------------------------------------------------------- |
@@ -203,7 +207,7 @@ The launcher has no dedicated settings for the vLLM flags `--revision` and
 reads the revision. The launcher requires the `[diffusion]` table and every backend table, which
 copy `config/inference-server.toml` with the teacher's host name and models.
 
-`config/inference-server-cuwm-teacher-qwen35.toml` serves the candidate teacher
+`config/inference-server-cuwm-teacher-qwen35.toml` serves the final teacher
 `Qwen/Qwen3.5-35B-A3B-FP8` at revision `9d1823d2dee688a6b25e77009dc727688c44936e` (37.5 GB) with
 the same host, served name and limits, so only the server configuration changes between the two
 teachers. `config/inference-server-cuwm-smoke-l4.toml` serves `Qwen/Qwen3-VL-4B-Instruct` in
@@ -215,8 +219,8 @@ eager mode on a Colab L4 to test the pipeline cheaply.
 appends one JSON record per label to the output file:
 
 ```bash
-uv run python scripts/label_cuwm_transitions.py --config config/cuwm-labels.toml \
-  --output data/interim/cuwm/labels.jsonl --gpu G4
+uv run python scripts/label_cuwm_transitions.py --config config/cuwm-labels-qwen35.toml \
+  --output data/interim/cuwm/labels.jsonl --gpu A100
 ```
 
 `--split` and `--limit` restrict a run to the first transitions of one split in task id and
@@ -232,9 +236,10 @@ client cannot detect, and is stored with every label.
 | `workers`                        | `8`                                           | Requests in flight, batched by vLLM                        |
 | `[text_model]`                   | `cuwm-teacher` at `teacher-server`            | `OpenAITextModel` options, `max_tokens` 512                |
 
-`config/cuwm-labels-qwen35.toml` labels with the Qwen3.5 teacher. It names the Qwen3.5 server
-configuration and sets `chat_template_kwargs = { enable_thinking = false }`, because Qwen3.5
-thinks before answering by default and its reasoning would otherwise fill the label.
+`config/cuwm-labels-qwen35.toml` wrote the final labels and differs from the pilot configuration
+`config/cuwm-labels.toml` above in two keys. It names the Qwen3.5 server configuration and sets
+`chat_template_kwargs = { enable_thinking = false }`, because Qwen3.5 thinks before answering by
+default and its reasoning would otherwise fill the label.
 
 `max_tokens` is the world model's own limit, so a label the student could not reproduce within
 512 tokens is rejected as truncated. Every screenshot of the run must be on disk before the first
@@ -312,17 +317,112 @@ channel difference exceeds 24, ignoring the top 40 rows, and filters nothing. Ex
 are kept, so a rerun with new labels replaces only the records; delete `edit_images/` after
 changing `image_max_pixels`.
 
+| Stage                           | Train | Validation | Test | Total |
+| ------------------------------- | ----: | ---------: | ---: | ----: |
+| Sampled (`sample.parquet`)      | 2,876 |         98 |  339 | 3,313 |
+| Labelled (`labels.jsonl`)       |       |            |      | 3,312 |
+| Exported (`text`, `image`)      | 2,873 |         98 |  339 | 3,310 |
+| Text training manifest (T1, T2) | 2,698 |         87 |  323 | 3,108 |
+| Image training manifest (T3)    | 2,640 |         84 |  317 | 3,041 |
+
+One sampled transition received no label and the two `excluded` transitions were dropped. The
+export holds 1,880, 61 and 192 trajectories per split. The training manifests drop the records
+whose screenshots were missing when they were prepared, see the
+[training README](../src/training/README.md#stage-the-dataset-on-colab). The cleaning rewrote
+1,322 labels. No label was filtered by quality, because the labels carry no quality field.
+
+### Hugging Face export
+
+The export is published as the private Hugging Face dataset `ABWM/agentnet-cuwm` at commit
+`658d52d39d971f65e86d46cf6533b86e544f6d1a` (2026-12-11). Reading it needs a token with read
+access to the `ABWM` organization:
+
+```python
+from huggingface_hub import snapshot_download
+
+root = snapshot_download(
+    "ABWM/agentnet-cuwm",
+    repo_type="dataset",
+    revision="658d52d39d971f65e86d46cf6533b86e544f6d1a",
+)
+```
+
+It has a `text` configuration (default) and an `image` configuration with the files of
+`data/processed/cuwm/`, plus `provenance/labels.jsonl` (the 3,312 labels before cleaning),
+`provenance/sample.parquet` (the 3,313 sampled transitions), `provenance/cuwm_labelling_prompt.md`
+and `LICENSE.txt`, the AgentNet MIT license. Image paths are relative to the repository root.
+
 ## Layout
 
-| Path                 | Contents                                                         |
-| -------------------- | ---------------------------------------------------------------- |
-| `data/raw/agentnet/` | Downloaded JSONL files, `REVISION.txt`, image index and manifest |
-| `data/interim/cuwm/` | CUWM transitions, their sample, overlap report and build summary |
-| `data/processed/`    | Model-ready CUWM training records, screenshots and manifest      |
+| Path                               | Contents                                                              |
+| ---------------------------------- | --------------------------------------------------------------------- |
+| `data/raw/agentnet/`               | Downloaded JSONL files, `REVISION.txt`, image index and manifest      |
+| `data/raw/cuwm_updated/`           | `text/` and `image/` splits of the export, input of the manifests     |
+| `data/raw/cuwm/`                   | `text_images/` and `edit_images/` of the export                       |
+| `data/interim/cuwm/`               | CUWM transitions, their sample, overlap report, build summary, labels |
+| `data/processed/cuwm/`             | Export written by `scripts/export_cuwm_dataset.py`                    |
+| `data/processed/cuwm_export_text/` | Training manifest of the textual stage (T1, T2)                       |
+| `data/processed/cuwm_export_edit/` | Training manifest of the image editing stage (T3)                     |
 
-`scripts/prepare_transitions.py` writes the shared CUWM transition manifest, its trajectory
-splits, and a validation report to `data/processed/cuwm_transitions/`; the expected label
-format is described in the [training README](../src/training/README.md#dataset-contract).
+`scripts/prepare_transitions.py` writes the training manifests with
+`config/training/cuwm_export_text.toml` and `config/training/cuwm_export_edit.toml`. With
+`config/training/data.toml` it instead builds a manifest from the AgentNet JSONL and a label file
+in canonical columns in `data/processed/cuwm_transitions/`, which no reported run used. The
+manifest format is described in the [training README](../src/training/README.md#dataset-contract).
 
 Exploration of the data is in `notebooks/01_agentnet_eda.ipynb` and
 `notebooks/02_agentnet_images_eda.ipynb`.
+
+## Personal data
+
+AgentNet screenshots are recordings of real desktops. According to the OpenCUA paper (arXiv
+2508.09123, Section 2.2), the annotation tool ran on the annotators' personal computers, the
+annotators were recruited from crowdsourcing platforms and annotation companies, all of them
+signed consent forms, and a multi-layer privacy protection mechanism safeguarded their data.
+
+This project did not screen the screenshots or labels for personal data. Screenshots can still
+show names, email addresses, file names, browser history or document contents, and the teacher
+labels can quote such text, because they describe what changes on the screen. To limit exposure,
+raw screenshots, labels and exports are gitignored and never committed, the export
+`ABWM/agentnet-cuwm` is private, and the teacher ran on a server the team launched itself on
+Colab. Check screenshots and labels for personal data before showing them in a publication.
+
+## Collection and terms of use
+
+No data was scraped. The AgentNet annotation files were downloaded from the Hugging Face Hub
+with the `huggingface_hub` client at the pinned revision
+`d76ee50a63fad81cfdbe576416757d7c2091ed50`. Screenshots were read from the dataset's own zip
+archives at the same revision with HTTP range requests, which fetch only the needed images.
+OSWorld task files come from the OSWorld repository under Apache 2.0.
+
+The AgentNet card lists prohibited uses: uses that violate applicable laws, illegal, unethical or
+harmful uses, reproduction or distribution that infringes intellectual property, and uses that
+do not respect the privacy rights and confidentiality of the data subjects. This project uses the
+data for research only.
+
+## License of derived data
+
+The transitions, teacher labels and the export `ABWM/agentnet-cuwm` are derived from AgentNet and
+are released under its MIT license (copyright 2025 The OpenCUA Authors), which the export keeps in
+`LICENSE.txt`. The AgentNet prohibited uses apply to them as well. The labels were written by
+`Qwen/Qwen3.5-35B-A3B-FP8`, released by Qwen under Apache 2.0. Work that uses the export should
+acknowledge AgentNet and cite the OpenCUA paper, as the AgentNet card asks.
+
+## Risks of applying a computer-use agent
+
+The agents of this project act only inside OSWorld virtual machines in Docker, without personal
+accounts; the Google Drive and Google account tasks are left out. Applied to a real desktop, a
+computer-use agent and its world model bring risks that this project did not mitigate:
+
+- **Irreversible actions.** A wrong click or key can delete files, send messages or submit forms.
+  The world model predicts outcomes but does not block actions, and its predictions can be wrong
+  (see the offline results in the root README).
+- **Privacy.** Every step sends a screenshot of the whole screen to the inference server, which
+  sees everything that is open, including messages and credentials.
+- **Untrusted screen content.** Text on a web page or in a document reaches the policy as input
+  and can steer it, as a prompt injection.
+- **Misuse.** An agent that operates a GUI can automate spam, scraping against terms of service
+  or account abuse.
+
+Running such an agent outside a sandbox would require a disposable environment without personal
+data, human confirmation of irreversible actions and limits on network access.
